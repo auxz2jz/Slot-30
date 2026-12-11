@@ -24,6 +24,7 @@ jobs:
           mkdir -p /tmp/thermal-test
           javac -d /tmp/thermal-test android/app/src/main/java/com/thermalcore/hybrid/PacketAssembler.java android/tests/PacketAssemblerTest.java
           java -cp /tmp/thermal-test com.thermalcore.hybrid.PacketAssemblerTest
+      - uses: android-actions/setup-android@v3
       - name: Install Android SDK 35
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
       - name: Build APK
