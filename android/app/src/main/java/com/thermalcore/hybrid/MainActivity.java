@@ -59,12 +59,14 @@ public final class MainActivity extends Activity {
     private CameraCaptureSession comparisonSession;
     private ImageReader comparisonReader;
     private int phoneGeneration;
-    private boolean phoneBusy,phonePermissionPending,phoneCaptureAfterPermission;
+    private boolean phoneBusy,phonePermissionPending,phoneCaptureAfterPermission,phoneRepeating,phoneWaitingTorch;
+    private long phoneFrameCount,phoneLastFrameNs,phoneLastArrivalNs,phoneBytesTotal,phoneLastEventMs;
+    private volatile String phoneFrameMeta="{}";
     private long phoneStartMs,phoneStartPackets;
     private volatile long liveStartedAt,lastPacketAt,liveRestartCount,liveEndedAt;
     private volatile String stopReason="";
     private final String sessionId=java.util.UUID.randomUUID().toString();
-    private static final String VERSION="0.3.3";
+    private static final String VERSION="0.3.4";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
@@ -260,7 +262,7 @@ public final class MainActivity extends Activity {
     }
     private static JSONArray numbers(float[] a){JSONArray out=new JSONArray();if(a!=null)for(float x:a)try{out.put(Float.isFinite(x)?(double)x:JSONObject.NULL);}catch(Exception ignored){}return out;}
     private void phoneState(String status,String msg,long count,long sensorNs){
-        try{phoneStatusJson=new JSONObject().put("status",status).put("message",msg).put("ms",phoneStartMs==0?0:SystemClock.elapsedRealtime()-phoneStartMs).put("bytes",count).put("sensorTimestampNs",sensorNs).put("flirPacketsSinceStart",Math.max(0,packets-phoneStartPackets)).put("flirStreaming","streaming".equals(state)).toString();event("phone_camera_test",status+" "+msg+" bytes="+count+" elapsedMs="+(phoneStartMs==0?0:SystemClock.elapsedRealtime()-phoneStartMs));}catch(Exception ignored){}
+        try{phoneStatusJson=new JSONObject().put("status",status).put("message",msg).put("ms",phoneStartMs==0?0:SystemClock.elapsedRealtime()-phoneStartMs).put("bytes",count).put("sensorTimestampNs",sensorNs).put("preview",phoneRepeating).put("phoneFrames",phoneFrameCount).put("phoneBytesTotal",phoneBytesTotal).put("phoneArrivalElapsedNs",phoneLastArrivalNs).put("flirPacketsSinceStart",Math.max(0,packets-phoneStartPackets)).put("flirStreaming","streaming".equals(state)).toString();if(!"STREAMING".equals(status)||SystemClock.elapsedRealtime()-phoneLastEventMs>=2000){phoneLastEventMs=SystemClock.elapsedRealtime();event("phone_camera_test",status+" "+msg+" bytes="+count+" frames="+phoneFrameCount+" elapsedMs="+(phoneStartMs==0?0:SystemClock.elapsedRealtime()-phoneStartMs));}}catch(Exception ignored){}
     }
     private String scanPhoneCameras() throws Exception{
         long t=SystemClock.elapsedRealtime();CameraManager cm=(CameraManager)getSystemService(CAMERA_SERVICE);if(cm==null)throw new IllegalStateException("no camera service");
@@ -278,32 +280,40 @@ public final class MainActivity extends Activity {
         JSONArray concurrent=new JSONArray();if(Build.VERSION.SDK_INT>=30)for(java.util.Set<String> group:cm.getConcurrentCameraIds()){JSONArray labels=new JSONArray();for(String id:group)if(aliases.containsKey(id))labels.put(aliases.get(id));concurrent.put(labels);}
         phoneInventoryJson=new JSONObject().put("status","COMPLETE").put("permission",checkSelfPermission(android.Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED).put("cameras",cameras).put("concurrentGroups",concurrent).put("selectedRear",chosen==null?JSONObject.NULL:aliases.get(chosen)).put("ms",SystemClock.elapsedRealtime()-t).toString();event("phone_camera_inventory","count="+cameras.length()+" rearSelected="+(chosen!=null)+" ms="+(SystemClock.elapsedRealtime()-t));return chosen;
     }
-    private void beginPhoneCheck(boolean capture){
-        if(destroyed||!torchForeground||phoneBusy||phonePermissionPending)return;
+    private void beginPhoneCheck(boolean capture){beginPhoneCheck(capture,false);}
+    private void beginPhoneCheck(boolean capture,boolean repeat){
+        if(destroyed||!torchForeground||phoneBusy||phonePermissionPending||phoneWaitingTorch)return;
+        phoneRepeating=repeat;phoneFrameCount=phoneBytesTotal=phoneLastFrameNs=phoneLastArrivalNs=phoneLastEventMs=0;phoneFrameMeta="{}";
         phoneStartMs=SystemClock.elapsedRealtime();phoneStartPackets=packets;
         if(checkSelfPermission(android.Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){phonePermissionPending=true;phoneCaptureAfterPermission=capture;phoneState("PERMISSION","Allow optional camera access for lens metadata and test",0,0);requestPermissions(new String[]{android.Manifest.permission.CAMERA},PHONE_CAMERA_PERMISSION);return;}
-        try{String id=scanPhoneCameras();if(!capture){phoneState("COMPLETE","Camera capabilities checked; no image captured",0,0);return;}if(torchOn||torchPending){phoneState("BLOCKED","Turn phone flashlight off before camera test",0,0);return;}if(id==null){phoneState("UNAVAILABLE","No rear JPEG camera available",0,0);return;}startPhoneCapture(id);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();}
+        try{String id=scanPhoneCameras();if(!capture){phoneState("COMPLETE","Camera capabilities checked; no image captured",0,0);return;}if(id==null){phoneState("UNAVAILABLE","No rear JPEG camera available",0,0);return;}if(torchOn||torchPending){phoneWaitingTorch=true;phoneState("RUNNING","Turning flashlight off before camera test",0,0);waitForTorchOff(id,SystemClock.elapsedRealtime()+4000);return;}startPhoneCapture(id);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();}
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
         super.onRequestPermissionsResult(request,permissions,results);if(request!=PHONE_CAMERA_PERMISSION)return;phonePermissionPending=false;boolean capture=phoneCaptureAfterPermission;phoneCaptureAfterPermission=false;
         if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED){try{scanPhoneCameras();phoneState("COMPLETE",capture?"Permission granted; tap Capture comparison image again":"Camera capabilities checked",0,0);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);}}else phoneState("DENIED","Phone camera permission denied; FLIR unaffected",0,0);
     }
-    private void closePhoneCapture(){phoneBusy=false;phoneGeneration++;if(comparisonSession!=null){comparisonSession.close();comparisonSession=null;}if(comparisonCamera!=null){comparisonCamera.close();comparisonCamera=null;}if(comparisonReader!=null){comparisonReader.close();comparisonReader=null;}}
+    private void waitForTorchOff(String id,long deadline){if(!phoneWaitingTorch)return;if(!torchForeground||destroyed||SystemClock.elapsedRealtime()>deadline){phoneWaitingTorch=false;phoneState("BLOCKED","Flashlight did not turn off; turn it off and retry",0,0);return;}if(!torchPending&&torchOn){changePhoneTorch(false);}else if(!torchPending&&!torchOn){phoneWaitingTorch=false;try{startPhoneCapture(id);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();}return;}phoneHandler.postDelayed(()->waitForTorchOff(id,deadline),150);}
+    private void stopPhonePreview(String reason){if(phoneBusy||phoneWaitingTorch){phoneState(phoneFrameCount>0?"ENDED":"INCOMPLETE",reason,0,phoneLastFrameNs);closePhoneCapture();}}
+    private void closePhoneCapture(){phoneWaitingTorch=false;phoneBusy=false;phoneRepeating=false;phoneGeneration++;if(comparisonSession!=null){comparisonSession.close();comparisonSession=null;}if(comparisonCamera!=null){comparisonCamera.close();comparisonCamera=null;}if(comparisonReader!=null){comparisonReader.close();comparisonReader=null;}}
     @SuppressWarnings("deprecation") private void startPhoneCapture(String id) throws Exception{
         CameraManager cm=(CameraManager)getSystemService(CAMERA_SERVICE);CameraCharacteristics c=cm.getCameraCharacteristics(id);Size[] sizes=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP).getOutputSizes(ImageFormat.JPEG);Size best=sizes[0];for(Size z:sizes){long a=(long)z.getWidth()*z.getHeight(),b=(long)best.getWidth()*best.getHeight();if(Math.abs(a-640L*480)<Math.abs(b-640L*480))best=z;}
-        phoneBusy=true;phoneJpeg.set(null);int token=++phoneGeneration;phoneState("RUNNING","Opening rear camera for one comparison image",0,0);
+        phoneBusy=true;phoneJpeg.set(null);int token=++phoneGeneration;phoneState("RUNNING",phoneRepeating?"Opening rear camera for repeated preview":"Opening rear camera for one comparison image",0,0);
         comparisonReader=ImageReader.newInstance(best.getWidth(),best.getHeight(),ImageFormat.JPEG,2);
-        comparisonReader.setOnImageAvailableListener(reader->{if(token!=phoneGeneration)return;try(Image image=reader.acquireLatestImage()){if(image==null)return;java.nio.ByteBuffer buffer=image.getPlanes()[0].getBuffer();if(buffer.remaining()>8*1024*1024)throw new IOException("image too large");byte[] jpeg=new byte[buffer.remaining()];buffer.get(jpeg);phoneJpeg.set(jpeg);phoneState("PASS","Single phone image captured; not synchronized to FLIR",jpeg.length,image.getTimestamp());}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);}finally{closePhoneCapture();}},phoneHandler);
+        comparisonReader.setOnImageAvailableListener(reader->{if(token!=phoneGeneration)return;boolean received=false;try(Image image=reader.acquireLatestImage()){if(image==null)return;java.nio.ByteBuffer buffer=image.getPlanes()[0].getBuffer();if(buffer.remaining()>8*1024*1024)throw new IOException("image too large");byte[] jpeg=new byte[buffer.remaining()];buffer.get(jpeg);phoneFrameCount++;phoneBytesTotal+=jpeg.length;phoneLastFrameNs=image.getTimestamp();phoneLastArrivalNs=SystemClock.elapsedRealtimeNanos();phoneFrameMeta=new JSONObject().put("sequence",phoneFrameCount).put("sensorTimestampNs",phoneLastFrameNs).put("arrivalElapsedNs",phoneLastArrivalNs).put("bytes",jpeg.length).put("width",image.getWidth()).put("height",image.getHeight()).toString();phoneJpeg.set(jpeg);received=true;phoneState(phoneRepeating?"STREAMING":"PASS",phoneRepeating?"Repeated JPEG preview — unsynchronized":"Single phone image captured; not synchronized to FLIR",jpeg.length,phoneLastFrameNs);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();return;}if(received&&token==phoneGeneration){if(phoneRepeating)phoneHandler.postDelayed(()->requestPhoneFrame(token),500);else closePhoneCapture();}},phoneHandler);
         cm.openCamera(id,new CameraDevice.StateCallback(){
             @Override public void onOpened(CameraDevice camera){if(token!=phoneGeneration||!torchForeground){camera.close();return;}comparisonCamera=camera;try{camera.createCaptureSession(Collections.singletonList(comparisonReader.getSurface()),new CameraCaptureSession.StateCallback(){
-                @Override public void onConfigured(CameraCaptureSession session){if(token!=phoneGeneration){session.close();return;}comparisonSession=session;try{CaptureRequest.Builder b=camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);b.addTarget(comparisonReader.getSurface());b.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);b.set(CaptureRequest.FLASH_MODE,CaptureRequest.FLASH_MODE_OFF);session.capture(b.build(),null,phoneHandler);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();}}
+                @Override public void onConfigured(CameraCaptureSession session){if(token!=phoneGeneration){session.close();return;}comparisonSession=session;requestPhoneFrame(token);}
                 @Override public void onConfigureFailed(CameraCaptureSession session){session.close();if(token==phoneGeneration){phoneState("FAIL","Camera session configuration failed",0,0);closePhoneCapture();}}
             },phoneHandler);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();}}
             @Override public void onDisconnected(CameraDevice camera){camera.close();if(token==phoneGeneration){phoneState("FAIL","Phone camera disconnected",0,0);closePhoneCapture();}}
             @Override public void onError(CameraDevice camera,int error){camera.close();if(token==phoneGeneration){phoneState("FAIL","Phone camera error "+error,0,0);closePhoneCapture();}}
-        },phoneHandler);phoneHandler.postDelayed(()->{if(token==phoneGeneration&&phoneBusy){phoneState("FAIL","Phone camera capture timed out",0,0);closePhoneCapture();}},10000);
+        },phoneHandler);phoneHandler.postDelayed(()->{if(token==phoneGeneration&&phoneBusy&&phoneFrameCount==0){phoneState("FAIL","Phone camera first frame timed out",0,0);closePhoneCapture();}},10000);
     }
+    private void requestPhoneFrame(int token){if(token!=phoneGeneration||!phoneBusy||comparisonCamera==null||comparisonSession==null)return;long before=phoneFrameCount;try{CaptureRequest.Builder b=comparisonCamera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);b.addTarget(comparisonReader.getSurface());b.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);b.set(CaptureRequest.FLASH_MODE,CaptureRequest.FLASH_MODE_OFF);comparisonSession.capture(b.build(),null,phoneHandler);phoneHandler.postDelayed(()->{if(token==phoneGeneration&&phoneBusy&&phoneFrameCount==before){phoneState("FAIL","Phone preview frame timed out",0,0);closePhoneCapture();}},10000);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();}}
     public final class Bridge {
+        @JavascriptInterface public void startPhonePreview(){runOnUiThread(()->beginPhoneCheck(true,true));}
+        @JavascriptInterface public void stopPhonePreview(){runOnUiThread(()->stopPhonePreview("user stopped phone preview"));}
+        @JavascriptInterface public String phoneFrameMetadata(){return phoneFrameMeta;}
         @JavascriptInterface public String phoneCameraStatus(){return phoneStatusJson;}
         @JavascriptInterface public String phoneCameraInventory(){return phoneInventoryJson;}
         @JavascriptInterface public void checkPhoneCameras(boolean capture){runOnUiThread(()->beginPhoneCheck(capture));}
@@ -573,7 +583,7 @@ public final class MainActivity extends Activity {
         }
     }
     @Override protected void onStart(){super.onStart();torchForeground=true;event("lifecycle","onStart");}
-    @Override protected void onStop(){torchForeground=false;if(phoneBusy){phoneState("INCOMPLETE","App backgrounded during phone capture",0,0);closePhoneCapture();}phoneJpeg.set(null);releasePhoneTorch("app background");super.onStop();event("lifecycle","onStop mode="+testMode+" stage="+stage);if(worker!=null)requestStop("app moved to background");}
+    @Override protected void onStop(){torchForeground=false;if(phoneBusy||phoneWaitingTorch){phoneState("INCOMPLETE","App backgrounded during phone capture",0,phoneLastFrameNs);closePhoneCapture();}phoneJpeg.set(null);releasePhoneTorch("app background");super.onStop();event("lifecycle","onStop mode="+testMode+" stage="+stage);if(worker!=null)requestStop("app moved to background");}
     @Override protected void onDestroy(){
         torchForeground=false;closePhoneCapture();phoneJpeg.set(null);releasePhoneTorch("activity destroyed");if(torchCallbackRegistered){phoneCameras.unregisterTorchCallback(torchCallback);torchCallbackRegistered=false;}
         destroyed=true;requestStop("activity destroyed");
