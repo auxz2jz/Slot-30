@@ -127,3 +127,6 @@ v0.3.3 user reports fullscreen controls cover image. Phone discovery successful 
 
 ### TC-023A — reference preview and timing evidence
 Add small live aiming preview in Settings so reference samples can be aimed while main viewer is hidden. Display C/F unavailable for uncalibrated values. Deliver latest phone JPEG and associated timestamp/geometry atomically (same frame) via bounded single slot; protect torch handoff against old delayed callbacks. JS syntax/DOM and isolated reference math tested (30°C,86°F, no extrapolation/no references). Physical preview/crosshair/temperature estimate verification pending.
+
+### TC-023B — build correction
+Build 48775416896 failed Java compilation because Bridge.stopPhonePreview() shadowed the outer stopPhonePreview(String) method. PacketAssembler tests passed. Qualify the outer activity method explicitly; no USB transport changes. Rebuild required.

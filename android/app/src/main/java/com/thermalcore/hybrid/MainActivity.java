@@ -313,7 +313,7 @@ public final class MainActivity extends Activity {
     private void requestPhoneFrame(int token){if(token!=phoneGeneration||!phoneBusy||comparisonCamera==null||comparisonSession==null)return;long before=phoneFrameCount;try{CaptureRequest.Builder b=comparisonCamera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);b.addTarget(comparisonReader.getSurface());b.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);b.set(CaptureRequest.FLASH_MODE,CaptureRequest.FLASH_MODE_OFF);comparisonSession.capture(b.build(),null,phoneHandler);phoneHandler.postDelayed(()->{if(token==phoneGeneration&&phoneBusy&&phoneFrameCount==before){phoneState("FAIL","Phone preview frame timed out",0,0);closePhoneCapture();}},10000);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();}}
     public final class Bridge {
         @JavascriptInterface public void startPhonePreview(){runOnUiThread(()->beginPhoneCheck(true,true));}
-        @JavascriptInterface public void stopPhonePreview(){runOnUiThread(()->stopPhonePreview("user stopped phone preview"));}
+        @JavascriptInterface public void stopPhonePreview(){runOnUiThread(()->MainActivity.this.stopPhonePreview("user stopped phone preview"));}
         @JavascriptInterface public String takePhoneFrame(){synchronized(phoneFrameLock){byte[] jpeg=phoneJpeg.getAndSet(null);if(jpeg==null)return "";try{return new JSONObject().put("meta",new JSONObject(phoneFrameMeta)).put("jpeg",Base64.encodeToString(jpeg,Base64.NO_WRAP)).toString();}catch(Exception e){return "";}}}
         @JavascriptInterface public String phoneCameraStatus(){return phoneStatusJson;}
         @JavascriptInterface public String phoneCameraInventory(){return phoneInventoryJson;}
