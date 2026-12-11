@@ -22,7 +22,10 @@ public final class MainActivity extends Activity {
     private WebView web;
     private volatile String state="idle", stage="idle", message="";
     private volatile long bytes, packets, overwritten, badHeaders;
-    private volatile boolean stop, destroyed;
+    private volatile boolean stop, destroyed, needsDetach;
+    private volatile long attempt;
+    private final String sessionId=java.util.UUID.randomUUID().toString();
+    private static final String VERSION="0.2.2";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
@@ -33,23 +36,61 @@ public final class MainActivity extends Activity {
 
     private synchronized void event(String kind,String detail) {
         try {
-            JSONObject e=new JSONObject().put("seq",++seq).put("utcMs",System.currentTimeMillis())
+            JSONObject e=new JSONObject().put("version",VERSION).put("session",sessionId).put("attempt",attempt).put("seq",++seq).put("utcMs",System.currentTimeMillis())
                 .put("elapsedMs",SystemClock.elapsedRealtime()-session).put("kind",kind)
                 .put("stage",stage).put("state",state).put("detail",detail);
             trace.put(e);
-            while(trace.length()>300) trace.remove(0);
+            while(trace.length()>600) trace.remove(0);
             getPreferences(MODE_PRIVATE).edit().putString("native_trace",trace.toString()).apply();
         } catch(Exception ignored){}
     }
     private void transition(String s,String msg) {state=s;message=msg;event("state",s+": "+msg);}
     private synchronized String diagnosticReport() {
-        try{return new JSONObject().put("version","0.2.1").put("nativeStatus",new JSONObject(statusJson()))
+        try{return new JSONObject().put("version",VERSION).put("environment",environment()).put("needsDetach",needsDetach).put("nativeStatus",new JSONObject(statusJson()))
                 .put("events",trace).toString();}catch(Exception e){return "{}";}
     }
     private String statusJson() {
         try{return new JSONObject().put("state",state).put("stage",stage).put("message",message)
             .put("bytes",bytes).put("packets",packets).put("overwritten",overwritten)
-            .put("badHeaders",badHeaders).toString();}catch(Exception e){return "{}";}
+            .put("badHeaders",badHeaders).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).toString();}catch(Exception e){return "{}";}
+    }
+    private JSONObject environment() throws JSONException {
+        JSONObject j=new JSONObject().put("androidApi",Build.VERSION.SDK_INT).put("androidRelease",Build.VERSION.RELEASE)
+            .put("manufacturer",Build.MANUFACTURER).put("model",Build.MODEL).put("supportedAbis",new JSONArray(Arrays.asList(Build.SUPPORTED_ABIS)));
+        if(Build.VERSION.SDK_INT>=26){android.content.pm.PackageInfo p=WebView.getCurrentWebViewPackage();if(p!=null)j.put("webViewVersion",p.versionName);}
+        Intent b=registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if(b!=null)j.put("phoneBatteryPercent",b.getIntExtra(BatteryManager.EXTRA_LEVEL,-1)).put("phoneBatteryScale",b.getIntExtra(BatteryManager.EXTRA_SCALE,-1)).put("phoneBatteryStatus",b.getIntExtra(BatteryManager.EXTRA_STATUS,-1)).put("phoneBatteryPlugged",b.getIntExtra(BatteryManager.EXTRA_PLUGGED,-1));
+        return j;
+    }
+    private void inventory(UsbDevice d){
+        event("usb_inventory","VID="+Integer.toHexString(d.getVendorId())+" PID="+Integer.toHexString(d.getProductId())+" usbDeviceVersion="+d.getVersion()+" deviceClass="+d.getDeviceClass()+" configurations="+d.getConfigurationCount());
+        for(int i=0;i<d.getConfigurationCount();i++){
+            UsbConfiguration c=d.getConfiguration(i);
+            event("usb_configuration","id="+c.getId()+" maxPowerMa="+c.getMaxPower()+" selfPowered="+c.isSelfPowered()+" remoteWakeup="+c.isRemoteWakeup());
+            for(int k=0;k<c.getInterfaceCount();k++){
+                UsbInterface u=c.getInterface(k);StringBuilder ep=new StringBuilder();
+                for(int n=0;n<u.getEndpointCount();n++){UsbEndpoint e=u.getEndpoint(n);ep.append(" addr=").append(Integer.toHexString(e.getAddress())).append(" type=").append(e.getType()).append(" maxPacket=").append(e.getMaxPacketSize()).append(" interval=").append(e.getInterval());}
+                event("usb_interface","id="+u.getId()+" alt="+u.getAlternateSetting()+" class="+u.getInterfaceClass()+" subclass="+u.getInterfaceSubclass()+" protocol="+u.getInterfaceProtocol()+ep);
+            }
+        }
+    }
+    private void query(UsbDeviceConnection c,String phase,String label,int type,int req,int idx,int len){
+        byte[] b=new byte[len];long t=SystemClock.elapsedRealtime();
+        try{
+            int n=c.controlTransfer(type,req,0,idx,b,len,350);
+            StringBuilder value=new StringBuilder();
+            for(int k=0;k<Math.min(n,len);k++)value.append(String.format(java.util.Locale.ROOT,"%02x",b[k]&255));
+            event("usb_readonly_probe",phase+" "+label+" type="+Integer.toHexString(type)+" req="+req+" index="+idx+" requested="+len+" returned="+n+" valueHex="+value+" ms="+(SystemClock.elapsedRealtime()-t));
+        }catch(Exception e){event("probe_error",phase+" "+label+" "+e.getClass().getSimpleName());}
+    }
+    private void probe(UsbDeviceConnection c,String phase,boolean interfaces){
+        query(c,phase,"GET_CONFIGURATION",0x80,8,0,1);
+        query(c,phase,"GET_STATUS device",0x80,0,0,2);
+        if(interfaces){
+            query(c,phase,"GET_INTERFACE 1",0x81,10,1,1);
+            query(c,phase,"GET_INTERFACE 2",0x81,10,2,1);
+            query(c,phase,"GET_STATUS endpoint 85",0x82,0,0x85,2);
+        }
     }
     private boolean matches(UsbDevice d){return d!=null&&d.getVendorId()==VID&&d.getProductId()==PID;}
     @SuppressWarnings("deprecation")
@@ -57,6 +98,7 @@ public final class MainActivity extends Activity {
         @Override public void onReceive(Context c,Intent i){
             UsbDevice d=i.getParcelableExtra(UsbManager.EXTRA_DEVICE);
             if(PERMISSION.equals(i.getAction())){
+                event("permission_callback","matchingDevice="+matches(d)+" granted="+i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED,false));
                 if(pending==null)return;
                 UsbDevice requested=pending;
                 pending=null;
@@ -65,7 +107,9 @@ public final class MainActivity extends Activity {
                 }
                 if(!stop&&!destroyed) startWorker(d);
             }else if(UsbManager.ACTION_USB_DEVICE_DETACHED.equals(i.getAction())&&matches(d)){
-                requestStop("camera detached");
+                needsDetach=false;event("usb_detached","FLIR detached");requestStop("camera detached");
+            }else if(UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(i.getAction())&&matches(d)){
+                event("usb_attached","FLIR attached; permission="+manager.hasPermission(d));
             }
         }
     };
@@ -74,7 +118,8 @@ public final class MainActivity extends Activity {
         manager=(UsbManager)getSystemService(USB_SERVICE);
         try{trace=new JSONArray(getPreferences(MODE_PRIVATE).getString("native_trace","[]"));}catch(Exception ignored){}
         event("startup","Android API "+Build.VERSION.SDK_INT+"; local bundled web interface");
-        IntentFilter f=new IntentFilter(PERMISSION);f.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        try{event("environment",environment().toString());}catch(Exception e){event("environment_error",e.getClass().getSimpleName());}
+        IntentFilter f=new IntentFilter(PERMISSION);f.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);f.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
         if(Build.VERSION.SDK_INT>=33)registerReceiver(receiver,f,Context.RECEIVER_NOT_EXPORTED);else registerReceiver(receiver,f);
         receiverRegistered=true;
         web=new WebView(this);
@@ -109,6 +154,7 @@ public final class MainActivity extends Activity {
             return p==null?"":Base64.encodeToString(p,Base64.NO_WRAP);
         }
         @JavascriptInterface public String diagnostics(){return diagnosticReport();}
+        @JavascriptInterface public void officialResult(String result){if(Arrays.asList("works","fails","not_tested").contains(result))event("official_app_manual_result",result); }
         @JavascriptInterface public void copy(String s){
             if(s==null||s.length()>2_000_000)return;
             runOnUiThread(()->{
@@ -149,12 +195,15 @@ public final class MainActivity extends Activity {
         },"thermal-save").start();
     }
     private void begin(){
-        if(destroyed||pending!=null||worker!=null)return;
+        if(destroyed||pending!=null||worker!=null){event("connect_blocked","capture or permission already active");return;}
+        attempt++;
         stop=false;bytes=packets=overwritten=badHeaders=0;latest.set(null);
         stage="detect";event("user_action","connect");
         UsbDevice d=null;
         for(UsbDevice x:manager.getDeviceList().values())if(matches(x)){d=x;break;}
-        if(d==null){transition("error","FLIR ONE not found. Plug in, power on, close official app.");return;}
+        if(d==null){needsDetach=false;event("usb_scan","deviceCount="+manager.getDeviceList().size()+" matching=false");transition("error","FLIR ONE not found. Plug in, power on, close official app.");return;}
+        if(needsDetach){event("connect_blocked","previous USB shutdown failed; disconnect/power-cycle required");transition("error","Unplug FLIR and power it off, then reconnect before trying again.");return;}
+        inventory(d);event("permission_state","alreadyGranted="+manager.hasPermission(d));
         event("detected","VID=09cb PID=1996 configurations="+d.getConfigurationCount());
         if(manager.hasPermission(d)){startWorker(d);return;}
         pending=d;stage="permission";transition("permission","Allow Android USB access");
@@ -179,8 +228,8 @@ public final class MainActivity extends Activity {
         stage="SET_INTERFACE "+id+" alt "+alt;
         int count=data==null?0:data.length;
         event("operation_start",stage+" payloadBytes="+count);
-        int result=c.controlTransfer(0x01,0x0b,alt,id,data,count,1000);
-        event("operation_result","return="+result);
+        long t=SystemClock.elapsedRealtime();int result=c.controlTransfer(0x01,0x0b,alt,id,data,count,1000);
+        event("operation_result","return="+result+" ms="+(SystemClock.elapsedRealtime()-t)+" requestType=01 request=0b value="+alt+" index="+id+" timeoutMs=1000");
         if(required)require(result==count,"USB control transfer returned "+result+" expected "+count);
     }
     private void capture(UsbDevice d){
@@ -199,7 +248,8 @@ public final class MainActivity extends Activity {
             }
             require(one!=null&&two!=null&&in!=null&&in.getType()==UsbConstants.USB_ENDPOINT_XFER_BULK,"Required interfaces or endpoint missing");
             stage="open";c=manager.openDevice(d);require(c!=null,"openDevice returned null");event("operation_result","opened");
-            stage="configuration 3";event("operation_result","setConfiguration="+c.setConfiguration(config));
+            stage="configuration 3";long cfgStart=SystemClock.elapsedRealtime();boolean configured=c.setConfiguration(config);event("operation_result","setConfiguration="+configured+" ms="+(SystemClock.elapsedRealtime()-cfgStart));
+            require(configured,"setConfiguration failed; unplug and power-cycle FLIR");
             stage="claim 1";claimed1=c.claimInterface(one,true);require(claimed1,"claim interface 1 failed");event("operation_result","claimed");
             stage="claim 2";claimed2=c.claimInterface(two,true);require(claimed2,"claim interface 2 failed");event("operation_result","claimed");
             control(c,2,0,null,true);control(c,1,0,null,false);
@@ -218,6 +268,7 @@ public final class MainActivity extends Activity {
                 if(reads<=12)event("bulk_read","requested="+requested+" returned="+n+" ms="+(SystemClock.elapsedRealtime()-readStart));
                 long now=SystemClock.elapsedRealtime();
                 if(n>0){
+                    if(bytes==0){boolean magic=n>=4&&(chunk[0]&255)==239&&(chunk[1]&255)==190&&chunk[2]==0&&chunk[3]==0;event("first_bulk_data","length="+n+" knownFrameMagic="+magic);if(magic&&n>=28){java.nio.ByteBuffer q=java.nio.ByteBuffer.wrap(chunk).order(java.nio.ByteOrder.LITTLE_ENDIAN);event("first_header_fields","payload="+Integer.toUnsignedLong(q.getInt(8))+" thermal="+Integer.toUnsignedLong(q.getInt(12))+" jpeg="+Integer.toUnsignedLong(q.getInt(16))+" status="+Integer.toUnsignedLong(q.getInt(20)));}}
                     bytes+=n;last=now;
                     long before=packets;
                     assembler.push(chunk,n,p->{
@@ -237,21 +288,22 @@ public final class MainActivity extends Activity {
                 if(now-lastPacket>12000)throw new IOException("No complete supported Gen 3 packet for 12 seconds");
             }
         }catch(Exception e){
-            if(!stop){event("error",e.getClass().getSimpleName()+": "+e.getMessage());transition("error",stage+": "+e.getMessage());}
+            if(!stop){event("error",e.getClass().getSimpleName()+": "+e.getMessage());if(c!=null){event("failure_snapshot","devicePresent="+manager.getDeviceList().containsValue(d)+" permission="+manager.hasPermission(d)+" fdOpen="+(c.getFileDescriptor()>=0));probe(c,"after_failure",claimed1&&claimed2);}needsDetach=manager.getDeviceList().containsValue(d);transition("error",stage+": "+e.getMessage()+(needsDetach?" — unplug and power-cycle before retry":""));}
         }finally{
             if(c!=null){
-                try{if(started||claimed2){int k=c.controlTransfer(0x01,0x0b,0,2,null,0,500);event("cleanup","stop frame result="+k);}}catch(Exception e){event("cleanup_error",e.getClass().getSimpleName());}
-                try{if(claimed1)c.controlTransfer(0x01,0x0b,0,1,null,0,500);}catch(Exception ignored){}
-                try{if(claimed2)c.releaseInterface(two);if(claimed1)c.releaseInterface(one);}catch(Exception ignored){}
+                try{if(started||claimed2){long t=SystemClock.elapsedRealtime();int k=c.controlTransfer(0x01,0x0b,0,2,null,0,500);event("cleanup","stop frame result="+k+" ms="+(SystemClock.elapsedRealtime()-t));if(k<0&&manager.getDeviceList().containsValue(d))needsDetach=true;}}catch(Exception e){event("cleanup_error",e.getClass().getSimpleName());}
+                try{if(claimed1)event("cleanup","stop fileio result="+c.controlTransfer(0x01,0x0b,0,1,null,0,500));}catch(Exception e){event("cleanup_error",e.getClass().getSimpleName());}
+                try{if(claimed2)event("cleanup","release2="+c.releaseInterface(two));if(claimed1)event("cleanup","release1="+c.releaseInterface(one));}catch(Exception e){event("cleanup_error",e.getClass().getSimpleName());}
                 try{c.close();}catch(Exception ignored){}
             }
             latest.set(null);
             if(stop){stage="idle";transition("idle","Disconnected");}
             worker=null;
-            event("worker_finished","USB resources closed");
+            event("worker_finished","USB resources closed; needsDetach="+needsDetach);
         }
     }
-    @Override protected void onStop(){super.onStop();if(worker!=null)requestStop("app moved to background");}
+    @Override protected void onStart(){super.onStart();event("lifecycle","onStart");}
+    @Override protected void onStop(){super.onStop();event("lifecycle","onStop");if(worker!=null)requestStop("app moved to background");}
     @Override protected void onDestroy(){
         destroyed=true;requestStop("activity destroyed");
         if(receiverRegistered)unregisterReceiver(receiver);
