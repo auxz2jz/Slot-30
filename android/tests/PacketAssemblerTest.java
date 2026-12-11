@@ -11,7 +11,9 @@ public final class PacketAssemblerTest {
         PacketAssembler a=new PacketAssembler();byte[] f=frame();
         a.push(Arrays.copyOfRange(f,0,17),17,received::add);
         if(!received.isEmpty())throw new AssertionError("premature packet");
-        a.push(Arrays.copyOfRange(f,17,f.length),f.length-17,received::add);
+        a.push(Arrays.copyOfRange(f,17,28),11,received::add);
+        if(a.nextReadLength(16384)!=10332||a.headerInfo()==null)throw new AssertionError("header sizing");
+        a.push(Arrays.copyOfRange(f,28,f.length),f.length-28,received::add);
         if(received.size()!=1||!Arrays.equals(f,received.get(0)))throw new AssertionError("split");
         byte[] mixed=new byte[3+2*f.length];Arrays.fill(mixed,0,3,(byte)7);
         System.arraycopy(f,0,mixed,3,f.length);System.arraycopy(f,0,mixed,3+f.length,f.length);
