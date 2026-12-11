@@ -43,7 +43,7 @@ public final class MainActivity extends Activity {
     }
     private void transition(String s,String msg) {state=s;message=msg;event("state",s+": "+msg);}
     private synchronized String diagnosticReport() {
-        try{return new JSONObject().put("version","0.2.0").put("nativeStatus",new JSONObject(statusJson()))
+        try{return new JSONObject().put("version","0.2.1").put("nativeStatus",new JSONObject(statusJson()))
                 .put("events",trace).toString();}catch(Exception e){return "{}";}
     }
     private String statusJson() {
@@ -205,11 +205,17 @@ public final class MainActivity extends Activity {
             control(c,2,0,null,true);control(c,1,0,null,false);
             control(c,1,1,null,true);control(c,2,1,new byte[2],true);started=true;
             stage="bulk endpoint 0x85";transition("streaming","Waiting for complete Gen 3 frames");
-            byte[] chunk=new byte[65536],drain=new byte[512];
+            byte[] chunk=new byte[16384],drain=new byte[512];
+            event("read_config","maxRead=16384 timeoutMs=1000 endpointMaxPacket="+in.getMaxPacketSize());
             PacketAssembler assembler=new PacketAssembler();
             long last=SystemClock.elapsedRealtime(),lastPacket=last,progress=last;
+            long reads=0,negative=0,zero=0,drainBytes=0; boolean headerLogged=false;
             while(!stop){
-                int n=c.bulkTransfer(in,chunk,chunk.length,250);
+                int requested=assembler.nextReadLength(chunk.length);
+                long readStart=SystemClock.elapsedRealtime();
+                int n=c.bulkTransfer(in,chunk,requested,1000);
+                reads++;
+                if(reads<=12)event("bulk_read","requested="+requested+" returned="+n+" ms="+(SystemClock.elapsedRealtime()-readStart));
                 long now=SystemClock.elapsedRealtime();
                 if(n>0){
                     bytes+=n;last=now;
@@ -220,10 +226,14 @@ public final class MainActivity extends Activity {
                         if(packets==1)event("first_packet","complete Gen 3 packet bytes="+p.length);
                     });
                     badHeaders=assembler.bad;
+                    if(!headerLogged&&assembler.headerInfo()!=null){headerLogged=true;event("frame_header",assembler.headerInfo());}
                     if(packets>before){lastPacket=now;message="Receiving thermal packets";}
-                }else if(fileIn!=null){c.bulkTransfer(fileIn,drain,drain.length,5);}
-                if(now-progress>=2000){event("progress","bytes="+bytes+" packets="+packets+" overwritten="+overwritten+" invalidHeaders="+badHeaders);progress=now;}
-                if(now-last>8000)throw new IOException("No USB bytes for 8 seconds");
+                }else {
+                    if(n<0)negative++;else zero++;
+                    if(fileIn!=null){int drained=c.bulkTransfer(fileIn,drain,drain.length,5);if(drained>0)drainBytes+=drained;}
+                }
+                if(now-progress>=2000){event("progress","bytes="+bytes+" packets="+packets+" overwritten="+overwritten+" invalidHeaders="+badHeaders+" reads="+reads+" negative="+negative+" zero="+zero+" fileioBytes="+drainBytes+" buffered="+assembler.buffered()+" devicePresent="+manager.getDeviceList().containsValue(d));progress=now;}
+                if(now-last>8000)throw new IOException("No USB bytes for 8 seconds; buffered="+assembler.buffered()+"; devicePresent="+manager.getDeviceList().containsValue(d));
                 if(now-lastPacket>12000)throw new IOException("No complete supported Gen 3 packet for 12 seconds");
             }
         }catch(Exception e){
