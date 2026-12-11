@@ -29,10 +29,11 @@ public final class MainActivity extends Activity {
     private volatile String resultsJson="{}";
     private volatile long observationStart, observationDuration;
     private volatile boolean attemptActive;
+    private volatile int displayDegrees=0;
     private volatile long liveStartedAt,lastPacketAt,liveRestartCount,liveEndedAt;
     private volatile String stopReason="";
     private final String sessionId=java.util.UUID.randomUUID().toString();
-    private static final String VERSION="0.2.7";
+    private static final String VERSION="0.2.8";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
@@ -65,7 +66,7 @@ public final class MainActivity extends Activity {
     private String statusJson() {
         try{return new JSONObject().put("state",state).put("stage",stage).put("message",message)
             .put("bytes",bytes).put("packets",packets).put("overwritten",overwritten)
-            .put("badHeaders",badHeaders).put("recoveredPreviews",recoveredPreviews).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).put("testMode",testMode).put("lastOutcome",lastOutcome).put("detachCount",detachCount).put("attachCount",attachCount).put("attemptActive",attemptActive).put("liveDurationMs",liveStartedAt==0?0:Math.max(0,(attemptActive?SystemClock.elapsedRealtime():liveEndedAt)-liveStartedAt)).put("lastPacketAgeMs",lastPacketAt==0?-1:Math.max(0,SystemClock.elapsedRealtime()-lastPacketAt)).put("liveRestarts",liveRestartCount).put("stopReason",stopReason).put("results",new JSONObject(resultsJson)).put("remainingMs",observationDuration>0?Math.max(0,observationDuration-(SystemClock.elapsedRealtime()-observationStart)):0).toString();}catch(Exception e){return "{}";}
+            .put("badHeaders",badHeaders).put("recoveredPreviews",recoveredPreviews).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).put("testMode",testMode).put("lastOutcome",lastOutcome).put("detachCount",detachCount).put("attachCount",attachCount).put("displayRotationDegrees",displayDegrees).put("attemptActive",attemptActive).put("liveDurationMs",liveStartedAt==0?0:Math.max(0,(attemptActive?SystemClock.elapsedRealtime():liveEndedAt)-liveStartedAt)).put("lastPacketAgeMs",lastPacketAt==0?-1:Math.max(0,SystemClock.elapsedRealtime()-lastPacketAt)).put("liveRestarts",liveRestartCount).put("stopReason",stopReason).put("results",new JSONObject(resultsJson)).put("remainingMs",observationDuration>0?Math.max(0,observationDuration-(SystemClock.elapsedRealtime()-observationStart)):0).toString();}catch(Exception e){return "{}";}
     }
     private JSONObject environment() throws JSONException {
         JSONObject j=new JSONObject().put("androidApi",Build.VERSION.SDK_INT).put("androidRelease",Build.VERSION.RELEASE)
@@ -128,6 +129,7 @@ public final class MainActivity extends Activity {
     };
     @Override public void onCreate(Bundle b){
         super.onCreate(b);
+        updateDisplayRotation();
         manager=(UsbManager)getSystemService(USB_SERVICE);
         try{trace=new JSONArray(getPreferences(MODE_PRIVATE).getString("native_trace","[]"));}catch(Exception ignored){}
         try{JSONObject saved=new JSONObject(getPreferences(MODE_PRIVATE).getString("isolation_results_v025","{}"));for(String mode:Arrays.asList("open","configure","claim","stream","reference","live")){JSONObject row=saved.optJSONObject(mode);if(row!=null&&Arrays.asList("RUNNING","LIVE").contains(row.optString("outcome"))){row.put("outcome","INCOMPLETE").put("reason","Previous app session ended before completion");}}resultsJson=saved.toString();}catch(Exception ignored){}
@@ -160,7 +162,14 @@ public final class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         web.loadUrl(ORIGIN);
     }
+    @SuppressWarnings("deprecation") private void updateDisplayRotation(){
+        int degrees=getWindowManager().getDefaultDisplay().getRotation()*90;
+        if(displayDegrees!=degrees){displayDegrees=degrees;event("display_rotation","degrees="+degrees);}
+    }
+    @Override public void onConfigurationChanged(android.content.res.Configuration config){super.onConfigurationChanged(config);updateDisplayRotation();}
+    @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(focused)updateDisplayRotation();}
     public final class Bridge {
+        @JavascriptInterface public int displayRotation(){return displayDegrees;}
         @JavascriptInterface public void connect(String mode){if(Arrays.asList("open","configure","claim","stream","reference","live").contains(mode))runOnUiThread(()->begin(mode));}
         @JavascriptInterface public void disconnect(){runOnUiThread(()->requestStop("user disconnect"));}
         @JavascriptInterface public String status(){return statusJson();}
