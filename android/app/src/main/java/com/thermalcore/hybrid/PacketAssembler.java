@@ -8,6 +8,18 @@ final class PacketAssembler {
     private int used;
     long bad;
     private long u32(int p){return (buf[p]&255L)|((buf[p+1]&255L)<<8)|((buf[p+2]&255L)<<16)|((buf[p+3]&255L)<<24);}
+    int buffered(){return used;}
+    String headerInfo(){
+        if(used<28||(buf[0]&255)!=239||(buf[1]&255)!=190||buf[2]!=0||buf[3]!=0)return null;
+        return "magic=EFBE0000 payload="+u32(8)+" thermal="+u32(12)+" jpeg="+u32(16)+" status="+u32(20)+" buffered="+used;
+    }
+    int nextReadLength(int max){
+        if(used>=28&&headerInfo()!=null){
+            long remaining=28+u32(8)-used;
+            if(remaining>0&&remaining<=MAX)return (int)Math.min(max,remaining);
+        }
+        return max;
+    }
     void push(byte[] input,int n,Consumer<byte[]> emit){
         if(n<0||n>input.length||n>65536)throw new IllegalArgumentException("chunk size");
         if(used+n>buf.length){used=0;bad++;}
