@@ -1,0 +1,2 @@
+# Project instructions
+Before changes, read the [master instruction library](https://github.com/auxz2jz/master-instruction-library), beginning with INSTRUCTION_INDEX.md and its mandatory standards. README.md is the current project memory, roadmap, verification and diagnostic coverage checkpoint. No user-verified baseline yet. Preserve candidate source and record task IDs, test evidence, diagnostics and exact next step. All copy controls export full diagnostics; exclude private identifiers and raw imagery.
