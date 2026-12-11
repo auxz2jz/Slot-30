@@ -213,13 +213,14 @@ public final class MainActivity extends Activity {
                 long now=SystemClock.elapsedRealtime();
                 if(n>0){
                     bytes+=n;last=now;
+                    long before=packets;
                     assembler.push(chunk,n,p->{
                         packets++;
                         if(latest.getAndSet(p)!=null)overwritten++;
                         if(packets==1)event("first_packet","complete Gen 3 packet bytes="+p.length);
                     });
                     badHeaders=assembler.bad;
-                    if(packets>0&&latest.get()!=null){lastPacket=now;message="Receiving thermal packets";}
+                    if(packets>before){lastPacket=now;message="Receiving thermal packets";}
                 }else if(fileIn!=null){c.bulkTransfer(fileIn,drain,drain.length,5);}
                 if(now-progress>=2000){event("progress","bytes="+bytes+" packets="+packets+" overwritten="+overwritten+" invalidHeaders="+badHeaders);progress=now;}
                 if(now-last>8000)throw new IOException("No USB bytes for 8 seconds");
