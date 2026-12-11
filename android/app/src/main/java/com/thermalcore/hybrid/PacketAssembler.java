@@ -1,7 +1,7 @@
 package com.thermalcore.hybrid;
 import java.util.Arrays;
 import java.util.function.Consumer;
-/** Bounded assembler for FLIR ONE Gen 3 frames. Only complete packets leave this class. */
+/** Bounded assembler for FLIR ONE Gen 3 frames. Complete packets and explicitly separate diagnostic previews. */
 final class PacketAssembler {
     private static final int MAX=4*1024*1024;
     private final byte[] buf=new byte[MAX+65536+28];
@@ -12,6 +12,20 @@ final class PacketAssembler {
     String headerInfo(){
         if(used<28||(buf[0]&255)!=239||(buf[1]&255)!=190||buf[2]!=0||buf[3]!=0)return null;
         return "magic=EFBE0000 payload="+u32(8)+" thermal="+u32(12)+" jpeg="+u32(16)+" status="+u32(20)+" buffered="+used;
+    }
+    /** Copy only the received image prefix of an incomplete frame. Original header preserved. */
+    byte[] imagePreview(){
+        if(headerInfo()==null)return null;
+        long len=u32(8),thermal=u32(12),jpg=u32(16),status=u32(20);
+        if(thermal!=10332||len>MAX||len<thermal+jpg+status||used>=28+len||used<28+thermal)return null;
+        int end=28+(int)thermal;
+        // Include JPEG only when its declared bytes have arrived and JPEG markers match.
+        if(jpg>=4&&used>=end+jpg&&(buf[end]&255)==255&&(buf[end+1]&255)==216){
+            int jend=end+(int)jpg;boolean eoi=false;
+            for(int k=jend-2;k>=end+2&&k>=jend-64;k--){if((buf[k]&255)==255&&(buf[k+1]&255)==217){eoi=true;break;}}
+            if(eoi)end=jend;
+        }
+        return Arrays.copyOf(buf,end);
     }
     int nextReadLength(int max){
         if(used>=28&&headerInfo()!=null){

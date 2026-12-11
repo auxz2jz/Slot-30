@@ -25,10 +25,12 @@ public final class MainActivity extends Activity {
     private volatile boolean stop, destroyed, needsDetach;
     private volatile long attempt;
     private final String sessionId=java.util.UUID.randomUUID().toString();
-    private static final String VERSION="0.2.2";
+    private static final String VERSION="0.2.3";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
+    private final AtomicReference<byte[]> preview=new AtomicReference<>();
+    private volatile long recoveredPreviews;
     private JSONArray trace=new JSONArray();
     private long seq, session=SystemClock.elapsedRealtime();
     private byte[] pendingSave;
@@ -52,7 +54,7 @@ public final class MainActivity extends Activity {
     private String statusJson() {
         try{return new JSONObject().put("state",state).put("stage",stage).put("message",message)
             .put("bytes",bytes).put("packets",packets).put("overwritten",overwritten)
-            .put("badHeaders",badHeaders).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).toString();}catch(Exception e){return "{}";}
+            .put("badHeaders",badHeaders).put("recoveredPreviews",recoveredPreviews).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).toString();}catch(Exception e){return "{}";}
     }
     private JSONObject environment() throws JSONException {
         JSONObject j=new JSONObject().put("androidApi",Build.VERSION.SDK_INT).put("androidRelease",Build.VERSION.RELEASE)
@@ -153,6 +155,7 @@ public final class MainActivity extends Activity {
             byte[] p=latest.getAndSet(null);
             return p==null?"":Base64.encodeToString(p,Base64.NO_WRAP);
         }
+        @JavascriptInterface public String takePreview(){byte[] p=preview.getAndSet(null);return p==null?"":Base64.encodeToString(p,Base64.NO_WRAP);}
         @JavascriptInterface public String diagnostics(){return diagnosticReport();}
         @JavascriptInterface public void officialResult(String result){if(Arrays.asList("works","fails","not_tested").contains(result))event("official_app_manual_result",result); }
         @JavascriptInterface public void copy(String s){
@@ -197,7 +200,7 @@ public final class MainActivity extends Activity {
     private void begin(){
         if(destroyed||pending!=null||worker!=null){event("connect_blocked","capture or permission already active");return;}
         attempt++;
-        stop=false;bytes=packets=overwritten=badHeaders=0;latest.set(null);
+        stop=false;bytes=packets=overwritten=badHeaders=recoveredPreviews=0;latest.set(null);preview.set(null);
         stage="detect";event("user_action","connect");
         UsbDevice d=null;
         for(UsbDevice x:manager.getDeviceList().values())if(matches(x)){d=x;break;}
@@ -234,6 +237,7 @@ public final class MainActivity extends Activity {
     }
     private void capture(UsbDevice d){
         UsbDeviceConnection c=null;UsbInterface one=null,two=null;boolean claimed1=false,claimed2=false,started=false;
+        PacketAssembler assembler=new PacketAssembler();
         try{
             stage="configuration 3";
             UsbConfiguration config=null;
@@ -256,12 +260,11 @@ public final class MainActivity extends Activity {
             control(c,1,1,null,true);control(c,2,1,new byte[2],true);started=true;
             stage="bulk endpoint 0x85";transition("streaming","Waiting for complete Gen 3 frames");
             byte[] chunk=new byte[16384],drain=new byte[512];
-            event("read_config","maxRead=16384 timeoutMs=1000 endpointMaxPacket="+in.getMaxPacketSize());
-            PacketAssembler assembler=new PacketAssembler();
+            event("read_config","fixedRead=16384 timeoutMs=1000 endpointMaxPacket="+in.getMaxPacketSize()+"; no sub-packet tail requests");
             long last=SystemClock.elapsedRealtime(),lastPacket=last,progress=last;
             long reads=0,negative=0,zero=0,drainBytes=0; boolean headerLogged=false;
             while(!stop){
-                int requested=assembler.nextReadLength(chunk.length);
+                int requested=chunk.length;
                 long readStart=SystemClock.elapsedRealtime();
                 int n=c.bulkTransfer(in,chunk,requested,1000);
                 reads++;
@@ -288,7 +291,7 @@ public final class MainActivity extends Activity {
                 if(now-lastPacket>12000)throw new IOException("No complete supported Gen 3 packet for 12 seconds");
             }
         }catch(Exception e){
-            if(!stop){event("error",e.getClass().getSimpleName()+": "+e.getMessage());if(c!=null){event("failure_snapshot","devicePresent="+manager.getDeviceList().containsValue(d)+" permission="+manager.hasPermission(d)+" fdOpen="+(c.getFileDescriptor()>=0));probe(c,"after_failure",claimed1&&claimed2);}needsDetach=manager.getDeviceList().containsValue(d);transition("error",stage+": "+e.getMessage()+(needsDetach?" — unplug and power-cycle before retry":""));}
+            if(!stop){byte[] partial=assembler.imagePreview();if(partial!=null){preview.set(partial);recoveredPreviews++;event("recovered_preview","bytes="+partial.length+" "+assembler.headerInfo()+"; metadata incomplete; shutter state unknown; not live");}event("error",e.getClass().getSimpleName()+": "+e.getMessage());if(c!=null){event("failure_snapshot","devicePresent="+manager.getDeviceList().containsValue(d)+" permission="+manager.hasPermission(d)+" fdOpen="+(c.getFileDescriptor()>=0));probe(c,"after_failure",claimed1&&claimed2);}needsDetach=manager.getDeviceList().containsValue(d);transition("error",stage+": "+e.getMessage()+(needsDetach?" — unplug and power-cycle before retry":""));}
         }finally{
             if(c!=null){
                 try{if(started||claimed2){long t=SystemClock.elapsedRealtime();int k=c.controlTransfer(0x01,0x0b,0,2,null,0,500);event("cleanup","stop frame result="+k+" ms="+(SystemClock.elapsedRealtime()-t));if(k<0&&manager.getDeviceList().containsValue(d))needsDetach=true;}}catch(Exception e){event("cleanup_error",e.getClass().getSimpleName());}

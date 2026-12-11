@@ -19,6 +19,19 @@ public final class PacketAssemblerTest {
         System.arraycopy(f,0,mixed,3,f.length);System.arraycopy(f,0,mixed,3+f.length,f.length);
         a.push(mixed,mixed.length,received::add);
         if(received.size()!=3)throw new AssertionError("resync / concatenated");
+        PacketAssembler partial=new PacketAssembler();
+        byte[] full=new byte[52078];java.nio.ByteBuffer header=java.nio.ByteBuffer.wrap(full).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        full[0]=(byte)239;full[1]=(byte)190;header.putInt(8,52050);header.putInt(12,10332);header.putInt(16,41552);header.putInt(20,166);
+        full[10360]=(byte)255;full[10361]=(byte)216;full[51910]=(byte)255;full[51911]=(byte)217;
+        List<byte[]> done=new ArrayList<>();
+        partial.push(Arrays.copyOfRange(full,0,28),28,done::add);
+        if(partial.imagePreview()!=null)throw new AssertionError("header only must not preview");
+        partial.push(Arrays.copyOfRange(full,28,10360),10332,done::add);
+        if(partial.imagePreview().length!=10360)throw new AssertionError("thermal preview");
+        partial.push(Arrays.copyOfRange(full,10360,51912),41552,done::add);
+        if(partial.imagePreview().length!=51912||!done.isEmpty())throw new AssertionError("missing 166 metadata preview");
+        partial.push(Arrays.copyOfRange(full,51912,52078),166,done::add);
+        if(done.size()!=1||partial.imagePreview()!=null)throw new AssertionError("full frame not preview");
         System.out.println("PacketAssembler tests PASS");
     }
 }
