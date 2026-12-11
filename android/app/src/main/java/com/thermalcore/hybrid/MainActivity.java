@@ -4,6 +4,9 @@ import android.app.Activity;
 import android.app.PendingIntent;
 import android.content.*;
 import android.hardware.usb.*;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraAccessException;
 import android.os.*;
 import android.webkit.*;
 import android.view.*;
@@ -31,10 +34,15 @@ public final class MainActivity extends Activity {
     private volatile boolean attemptActive;
     private volatile int displayDegrees=0;
     private volatile boolean immersive=false;
+    private CameraManager phoneCameras;
+    private String torchCameraId;
+    private volatile boolean torchSupported,torchAvailable,torchOn,torchPending,torchOwned,torchForeground;
+    private boolean torchCallbackRegistered;
+    private volatile String torchMessage="Checking phone flashlight";
     private volatile long liveStartedAt,lastPacketAt,liveRestartCount,liveEndedAt;
     private volatile String stopReason="";
     private final String sessionId=java.util.UUID.randomUUID().toString();
-    private static final String VERSION="0.2.9";
+    private static final String VERSION="0.3.0";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
@@ -67,7 +75,7 @@ public final class MainActivity extends Activity {
     private String statusJson() {
         try{return new JSONObject().put("state",state).put("stage",stage).put("message",message)
             .put("bytes",bytes).put("packets",packets).put("overwritten",overwritten)
-            .put("badHeaders",badHeaders).put("recoveredPreviews",recoveredPreviews).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).put("testMode",testMode).put("lastOutcome",lastOutcome).put("detachCount",detachCount).put("attachCount",attachCount).put("displayRotationDegrees",displayDegrees).put("immersive",immersive).put("attemptActive",attemptActive).put("liveDurationMs",liveStartedAt==0?0:Math.max(0,(attemptActive?SystemClock.elapsedRealtime():liveEndedAt)-liveStartedAt)).put("lastPacketAgeMs",lastPacketAt==0?-1:Math.max(0,SystemClock.elapsedRealtime()-lastPacketAt)).put("liveRestarts",liveRestartCount).put("stopReason",stopReason).put("results",new JSONObject(resultsJson)).put("remainingMs",observationDuration>0?Math.max(0,observationDuration-(SystemClock.elapsedRealtime()-observationStart)):0).toString();}catch(Exception e){return "{}";}
+            .put("badHeaders",badHeaders).put("recoveredPreviews",recoveredPreviews).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).put("testMode",testMode).put("lastOutcome",lastOutcome).put("detachCount",detachCount).put("attachCount",attachCount).put("displayRotationDegrees",displayDegrees).put("immersive",immersive).put("torch",new JSONObject(torchStatusJson())).put("attemptActive",attemptActive).put("liveDurationMs",liveStartedAt==0?0:Math.max(0,(attemptActive?SystemClock.elapsedRealtime():liveEndedAt)-liveStartedAt)).put("lastPacketAgeMs",lastPacketAt==0?-1:Math.max(0,SystemClock.elapsedRealtime()-lastPacketAt)).put("liveRestarts",liveRestartCount).put("stopReason",stopReason).put("results",new JSONObject(resultsJson)).put("remainingMs",observationDuration>0?Math.max(0,observationDuration-(SystemClock.elapsedRealtime()-observationStart)):0).toString();}catch(Exception e){return "{}";}
     }
     private JSONObject environment() throws JSONException {
         JSONObject j=new JSONObject().put("androidApi",Build.VERSION.SDK_INT).put("androidRelease",Build.VERSION.RELEASE)
@@ -161,6 +169,7 @@ public final class MainActivity extends Activity {
         web.addJavascriptInterface(new Bridge(),"ThermalNative");
         setContentView(web);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        initPhoneTorch();
         web.loadUrl(ORIGIN);
     }
     @SuppressWarnings("deprecation") private void updateDisplayRotation(){
@@ -179,7 +188,56 @@ public final class MainActivity extends Activity {
         if(immersive){applyViewerImmersive(false);web.evaluateJavascript("window.thermalExitFullscreen && window.thermalExitFullscreen()",null);}
         else super.onBackPressed();
     }
+    private final CameraManager.TorchCallback torchCallback=new CameraManager.TorchCallback(){
+        @Override public void onTorchModeChanged(String id,boolean enabled){
+            if(!id.equals(torchCameraId))return;
+            torchAvailable=true;torchOn=enabled;torchPending=false;if(!enabled)torchOwned=false;
+            torchMessage=enabled?"Phone flashlight on":"Phone flashlight off";
+            event("torch_state","available=true enabled="+enabled);
+            if(enabled&&torchOwned&&!torchForeground)releasePhoneTorch("not foreground");
+        }
+        @Override public void onTorchModeUnavailable(String id){
+            if(!id.equals(torchCameraId))return;
+            torchAvailable=false;torchOn=false;torchPending=false;torchOwned=false;
+            torchMessage="Phone flashlight temporarily unavailable";
+            event("torch_state","available=false");
+        }
+    };
+    private String torchStatusJson(){
+        try{return new JSONObject().put("supported",torchSupported).put("available",torchAvailable).put("on",torchOn).put("pending",torchPending).put("message",torchMessage).toString();}
+        catch(Exception e){return "{}";}
+    }
+    private void initPhoneTorch(){
+        try{
+            phoneCameras=(CameraManager)getSystemService(CAMERA_SERVICE);
+            if(phoneCameras!=null)for(String id:phoneCameras.getCameraIdList()){
+                CameraCharacteristics c=phoneCameras.getCameraCharacteristics(id);
+                if(Boolean.TRUE.equals(c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE))&&Integer.valueOf(CameraCharacteristics.LENS_FACING_BACK).equals(c.get(CameraCharacteristics.LENS_FACING))){torchCameraId=id;break;}
+            }
+            torchSupported=torchCameraId!=null;
+            torchMessage=torchSupported?"Waiting for flashlight availability":"No rear flashlight available";
+            if(torchSupported){phoneCameras.registerTorchCallback(torchCallback,new Handler(Looper.getMainLooper()));torchCallbackRegistered=true;}
+            event("torch_inventory","rearFlashAvailable="+torchSupported);
+        }catch(Exception e){torchSupported=false;torchMessage="Flashlight detection failed";event("torch_error","inventory "+e.getClass().getSimpleName());}
+    }
+    private void changePhoneTorch(boolean enabled){
+        if(!torchSupported||phoneCameras==null||!torchAvailable||!torchForeground){torchMessage="Phone flashlight unavailable";event("torch_blocked","available="+torchAvailable+" foreground="+torchForeground);return;}
+        if(torchPending)return;
+        long t=SystemClock.elapsedRealtime();torchPending=true;event("torch_request","enabled="+enabled);
+        try{
+            phoneCameras.setTorchMode(torchCameraId,enabled);torchOwned=enabled;torchMessage="Waiting for flashlight confirmation";
+            event("torch_request_result","accepted=true ms="+(SystemClock.elapsedRealtime()-t));
+            new Handler(Looper.getMainLooper()).postDelayed(()->{if(torchPending){torchPending=false;torchMessage="Flashlight confirmation timed out";event("torch_timeout","no callback");}},2000);
+        }catch(Exception e){torchPending=false;torchMessage=e instanceof SecurityException?"Android denied flashlight access":"Unable to change phone flashlight";event("torch_error",e.getClass().getSimpleName()+(e instanceof CameraAccessException?" reason="+((CameraAccessException)e).getReason():"")+" ms="+(SystemClock.elapsedRealtime()-t));}
+    }
+    private void releasePhoneTorch(String reason){
+        if(!torchOwned||phoneCameras==null||torchCameraId==null)return;
+        try{phoneCameras.setTorchMode(torchCameraId,false);torchOwned=false;torchPending=false;event("torch_release",reason);}
+        catch(Exception e){event("torch_error","release "+e.getClass().getSimpleName());}
+    }
     public final class Bridge {
+        @JavascriptInterface public String torchStatus(){return torchStatusJson();}
+        @JavascriptInterface public void setPhoneTorch(boolean enabled){runOnUiThread(()->changePhoneTorch(enabled));}
         @JavascriptInterface public void fullscreen(boolean enabled){runOnUiThread(()->applyViewerImmersive(enabled));}
         @JavascriptInterface public int displayRotation(){return displayDegrees;}
         @JavascriptInterface public void connect(String mode){if(Arrays.asList("open","configure","claim","stream","reference","live").contains(mode))runOnUiThread(()->begin(mode));}
@@ -442,9 +500,10 @@ public final class MainActivity extends Activity {
             event("worker_finished","USB resources closed; needsDetach="+needsDetach);
         }
     }
-    @Override protected void onStart(){super.onStart();event("lifecycle","onStart");}
-    @Override protected void onStop(){super.onStop();event("lifecycle","onStop mode="+testMode+" stage="+stage);if(worker!=null)requestStop("app moved to background");}
+    @Override protected void onStart(){super.onStart();torchForeground=true;event("lifecycle","onStart");}
+    @Override protected void onStop(){torchForeground=false;releasePhoneTorch("app background");super.onStop();event("lifecycle","onStop mode="+testMode+" stage="+stage);if(worker!=null)requestStop("app moved to background");}
     @Override protected void onDestroy(){
+        torchForeground=false;releasePhoneTorch("activity destroyed");if(torchCallbackRegistered){phoneCameras.unregisterTorchCallback(torchCallback);torchCallbackRegistered=false;}
         destroyed=true;requestStop("activity destroyed");
         if(receiverRegistered)unregisterReceiver(receiver);
         if(web!=null){web.removeJavascriptInterface("ThermalNative");web.destroy();}
