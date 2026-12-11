@@ -169,18 +169,18 @@ public final class MainActivity extends Activity {
     }
     @Override public void onConfigurationChanged(android.content.res.Configuration config){super.onConfigurationChanged(config);updateDisplayRotation();}
     @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(focused)updateDisplayRotation();}
-    @SuppressWarnings("deprecation") private void setImmersive(boolean enabled){
+    @SuppressWarnings("deprecation") private void applyViewerImmersive(boolean enabled){
         immersive=enabled;
         getWindow().getDecorView().setSystemUiVisibility(enabled?
             View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_LAYOUT_STABLE:0);
         event("immersive","enabled="+enabled);
     }
     @Override public void onBackPressed(){
-        if(immersive){setImmersive(false);web.evaluateJavascript("window.thermalExitFullscreen && window.thermalExitFullscreen()",null);}
+        if(immersive){applyViewerImmersive(false);web.evaluateJavascript("window.thermalExitFullscreen && window.thermalExitFullscreen()",null);}
         else super.onBackPressed();
     }
     public final class Bridge {
-        @JavascriptInterface public void fullscreen(boolean enabled){runOnUiThread(()->setImmersive(enabled));}
+        @JavascriptInterface public void fullscreen(boolean enabled){runOnUiThread(()->applyViewerImmersive(enabled));}
         @JavascriptInterface public int displayRotation(){return displayDegrees;}
         @JavascriptInterface public void connect(String mode){if(Arrays.asList("open","configure","claim","stream","reference","live").contains(mode))runOnUiThread(()->begin(mode));}
         @JavascriptInterface public void disconnect(){runOnUiThread(()->requestStop("user disconnect"));}
