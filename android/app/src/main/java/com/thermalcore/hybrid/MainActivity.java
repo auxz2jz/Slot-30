@@ -30,10 +30,11 @@ public final class MainActivity extends Activity {
     private volatile long observationStart, observationDuration;
     private volatile boolean attemptActive;
     private volatile int displayDegrees=0;
+    private volatile boolean immersive=false;
     private volatile long liveStartedAt,lastPacketAt,liveRestartCount,liveEndedAt;
     private volatile String stopReason="";
     private final String sessionId=java.util.UUID.randomUUID().toString();
-    private static final String VERSION="0.2.8";
+    private static final String VERSION="0.2.9";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
@@ -66,7 +67,7 @@ public final class MainActivity extends Activity {
     private String statusJson() {
         try{return new JSONObject().put("state",state).put("stage",stage).put("message",message)
             .put("bytes",bytes).put("packets",packets).put("overwritten",overwritten)
-            .put("badHeaders",badHeaders).put("recoveredPreviews",recoveredPreviews).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).put("testMode",testMode).put("lastOutcome",lastOutcome).put("detachCount",detachCount).put("attachCount",attachCount).put("displayRotationDegrees",displayDegrees).put("attemptActive",attemptActive).put("liveDurationMs",liveStartedAt==0?0:Math.max(0,(attemptActive?SystemClock.elapsedRealtime():liveEndedAt)-liveStartedAt)).put("lastPacketAgeMs",lastPacketAt==0?-1:Math.max(0,SystemClock.elapsedRealtime()-lastPacketAt)).put("liveRestarts",liveRestartCount).put("stopReason",stopReason).put("results",new JSONObject(resultsJson)).put("remainingMs",observationDuration>0?Math.max(0,observationDuration-(SystemClock.elapsedRealtime()-observationStart)):0).toString();}catch(Exception e){return "{}";}
+            .put("badHeaders",badHeaders).put("recoveredPreviews",recoveredPreviews).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).put("testMode",testMode).put("lastOutcome",lastOutcome).put("detachCount",detachCount).put("attachCount",attachCount).put("displayRotationDegrees",displayDegrees).put("immersive",immersive).put("attemptActive",attemptActive).put("liveDurationMs",liveStartedAt==0?0:Math.max(0,(attemptActive?SystemClock.elapsedRealtime():liveEndedAt)-liveStartedAt)).put("lastPacketAgeMs",lastPacketAt==0?-1:Math.max(0,SystemClock.elapsedRealtime()-lastPacketAt)).put("liveRestarts",liveRestartCount).put("stopReason",stopReason).put("results",new JSONObject(resultsJson)).put("remainingMs",observationDuration>0?Math.max(0,observationDuration-(SystemClock.elapsedRealtime()-observationStart)):0).toString();}catch(Exception e){return "{}";}
     }
     private JSONObject environment() throws JSONException {
         JSONObject j=new JSONObject().put("androidApi",Build.VERSION.SDK_INT).put("androidRelease",Build.VERSION.RELEASE)
@@ -168,7 +169,18 @@ public final class MainActivity extends Activity {
     }
     @Override public void onConfigurationChanged(android.content.res.Configuration config){super.onConfigurationChanged(config);updateDisplayRotation();}
     @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(focused)updateDisplayRotation();}
+    @SuppressWarnings("deprecation") private void setImmersive(boolean enabled){
+        immersive=enabled;
+        getWindow().getDecorView().setSystemUiVisibility(enabled?
+            View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_LAYOUT_STABLE:0);
+        event("immersive","enabled="+enabled);
+    }
+    @Override public void onBackPressed(){
+        if(immersive){setImmersive(false);web.evaluateJavascript("window.thermalExitFullscreen && window.thermalExitFullscreen()",null);}
+        else super.onBackPressed();
+    }
     public final class Bridge {
+        @JavascriptInterface public void fullscreen(boolean enabled){runOnUiThread(()->setImmersive(enabled));}
         @JavascriptInterface public int displayRotation(){return displayDegrees;}
         @JavascriptInterface public void connect(String mode){if(Arrays.asList("open","configure","claim","stream","reference","live").contains(mode))runOnUiThread(()->begin(mode));}
         @JavascriptInterface public void disconnect(){runOnUiThread(()->requestStop("user disconnect"));}
