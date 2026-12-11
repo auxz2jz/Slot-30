@@ -24,13 +24,15 @@ public final class MainActivity extends Activity {
     private volatile long bytes, packets, overwritten, badHeaders;
     private volatile boolean stop, destroyed, needsDetach;
     private volatile long attempt;
-    private volatile String testMode="reference", lastOutcome="not_run";
+    private volatile String testMode="live", lastOutcome="not_run";
     private volatile long detachCount, attachCount;
     private volatile String resultsJson="{}";
     private volatile long observationStart, observationDuration;
     private volatile boolean attemptActive;
+    private volatile long liveStartedAt,lastPacketAt,liveRestartCount,liveEndedAt;
+    private volatile String stopReason="";
     private final String sessionId=java.util.UUID.randomUUID().toString();
-    private static final String VERSION="0.2.6";
+    private static final String VERSION="0.2.7";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
@@ -63,7 +65,7 @@ public final class MainActivity extends Activity {
     private String statusJson() {
         try{return new JSONObject().put("state",state).put("stage",stage).put("message",message)
             .put("bytes",bytes).put("packets",packets).put("overwritten",overwritten)
-            .put("badHeaders",badHeaders).put("recoveredPreviews",recoveredPreviews).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).put("testMode",testMode).put("lastOutcome",lastOutcome).put("detachCount",detachCount).put("attachCount",attachCount).put("attemptActive",attemptActive).put("results",new JSONObject(resultsJson)).put("remainingMs",observationDuration>0?Math.max(0,observationDuration-(SystemClock.elapsedRealtime()-observationStart)):0).toString();}catch(Exception e){return "{}";}
+            .put("badHeaders",badHeaders).put("recoveredPreviews",recoveredPreviews).put("attempt",attempt).put("needsDetach",needsDetach).put("workerActive",worker!=null).put("testMode",testMode).put("lastOutcome",lastOutcome).put("detachCount",detachCount).put("attachCount",attachCount).put("attemptActive",attemptActive).put("liveDurationMs",liveStartedAt==0?0:Math.max(0,(attemptActive?SystemClock.elapsedRealtime():liveEndedAt)-liveStartedAt)).put("lastPacketAgeMs",lastPacketAt==0?-1:Math.max(0,SystemClock.elapsedRealtime()-lastPacketAt)).put("liveRestarts",liveRestartCount).put("stopReason",stopReason).put("results",new JSONObject(resultsJson)).put("remainingMs",observationDuration>0?Math.max(0,observationDuration-(SystemClock.elapsedRealtime()-observationStart)):0).toString();}catch(Exception e){return "{}";}
     }
     private JSONObject environment() throws JSONException {
         JSONObject j=new JSONObject().put("androidApi",Build.VERSION.SDK_INT).put("androidRelease",Build.VERSION.RELEASE)
@@ -128,7 +130,7 @@ public final class MainActivity extends Activity {
         super.onCreate(b);
         manager=(UsbManager)getSystemService(USB_SERVICE);
         try{trace=new JSONArray(getPreferences(MODE_PRIVATE).getString("native_trace","[]"));}catch(Exception ignored){}
-        try{JSONObject saved=new JSONObject(getPreferences(MODE_PRIVATE).getString("isolation_results_v025","{}"));for(String mode:Arrays.asList("open","configure","claim","stream","reference")){JSONObject row=saved.optJSONObject(mode);if(row!=null&&"RUNNING".equals(row.optString("outcome"))){row.put("outcome","INCOMPLETE").put("reason","Previous app session ended before completion");}}resultsJson=saved.toString();}catch(Exception ignored){}
+        try{JSONObject saved=new JSONObject(getPreferences(MODE_PRIVATE).getString("isolation_results_v025","{}"));for(String mode:Arrays.asList("open","configure","claim","stream","reference","live")){JSONObject row=saved.optJSONObject(mode);if(row!=null&&Arrays.asList("RUNNING","LIVE").contains(row.optString("outcome"))){row.put("outcome","INCOMPLETE").put("reason","Previous app session ended before completion");}}resultsJson=saved.toString();}catch(Exception ignored){}
         event("startup","Android API "+Build.VERSION.SDK_INT+"; local bundled web interface");
         try{event("environment",environment().toString());}catch(Exception e){event("environment_error",e.getClass().getSimpleName());}
         IntentFilter f=new IntentFilter(PERMISSION);f.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);f.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
@@ -155,10 +157,11 @@ public final class MainActivity extends Activity {
         });
         web.addJavascriptInterface(new Bridge(),"ThermalNative");
         setContentView(web);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         web.loadUrl(ORIGIN);
     }
     public final class Bridge {
-        @JavascriptInterface public void connect(String mode){if(Arrays.asList("open","configure","claim","stream","reference").contains(mode))runOnUiThread(()->begin(mode));}
+        @JavascriptInterface public void connect(String mode){if(Arrays.asList("open","configure","claim","stream","reference","live").contains(mode))runOnUiThread(()->begin(mode));}
         @JavascriptInterface public void disconnect(){runOnUiThread(()->requestStop("user disconnect"));}
         @JavascriptInterface public String status(){return statusJson();}
         @JavascriptInterface public String takeFrame(){
@@ -209,7 +212,7 @@ public final class MainActivity extends Activity {
     }
     private void begin(String mode){
         if(destroyed||pending!=null||worker!=null||attemptActive){event("connect_blocked","capture or permission already active");return;}
-        attempt++;testMode=mode;lastOutcome="running";attemptActive=true;observationDuration=0;event("isolation_start","mode="+mode+"; no forced claims or failure probes; close-only teardown");
+        attempt++;testMode=mode;lastOutcome="running";attemptActive=true;observationDuration=0;liveStartedAt=lastPacketAt=liveRestartCount=liveEndedAt=0;stopReason="";event("isolation_start","mode="+mode+"; no forced claims or failure probes; close-only teardown");
         stop=false;bytes=packets=overwritten=badHeaders=recoveredPreviews=0;latest.set(null);preview.set(null);
         stage="detect";result("RUNNING","Checking USB connection");event("user_action","connect");
         UsbDevice d=null;
@@ -232,7 +235,7 @@ public final class MainActivity extends Activity {
         Thread t=new Thread(()->capture(d),"flir-capture");worker=t;t.start();
     }
     private void requestStop(String reason){
-        stop=true;pending=null;latest.set(null);event("stop_request",reason);
+        stopReason=reason;stop=true;pending=null;latest.set(null);event("stop_request",reason);
         if(worker==null){if(attemptActive){lastOutcome="cancelled";result("INCOMPLETE",reason);attemptActive=false;}stage="idle";transition("idle",reason);}else transition("stopping",reason);
     }
     private void require(boolean ok,String why)throws IOException{if(!ok)throw new IOException(why);}
@@ -282,14 +285,16 @@ public final class MainActivity extends Activity {
         if(stop)throw new IOException("Observation interrupted");
         observationDuration=0;event("isolation_stage_pass",phase+" stableMs="+duration);
     }
-    private boolean referenceCapture(UsbDevice d,UsbDeviceConnection c,UsbEndpoint framesIn,UsbEndpoint telemetry,UsbEndpoint status,PacketAssembler initialAssembler)throws IOException {
+    private boolean referenceCapture(UsbDevice d,UsbDeviceConnection c,UsbEndpoint framesIn,UsbEndpoint telemetry,UsbEndpoint status,PacketAssembler initialAssembler,boolean continuous)throws IOException {
         byte[] data=new byte[65536],sideA=new byte[16384],sideB=new byte[16384];
         PacketAssembler current=initialAssembler;
         event("reference_read_config","frame=65536/100ms auxiliary=16384/10ms each loop; initial telemetry drain; bounded restarts=2");
         referenceStart(c,telemetry,sideA,true);
         long start=SystemClock.elapsedRealtime(),lastWhole=start,lastLog=start,sideBytesA=0,sideBytesB=0,readCount=0,errors=0;
         int restarts=0;
-        observationStart=start;observationDuration=30000;
+        observationStart=start;observationDuration=continuous?0:30000;
+        if(continuous){liveStartedAt=start;event("live_session_start","same verified reference transport; no automatic test cutoff");}
+        boolean qualified=false;
         stage="reference streaming";transition("streaming","Reference transport: waiting for Gen 3 packets");
         while(!stop){
             require(manager.getDeviceList().containsValue(d)&&manager.hasPermission(d),"USB disconnected or permission lost");
@@ -297,7 +302,7 @@ public final class MainActivity extends Activity {
             if(readCount<=12)event("reference_frame_read","requested="+data.length+" returned="+n);
             if(n>0){bytes+=n;long before=packets;
                 current.push(data,n,p->{packets++;if(latest.getAndSet(p)!=null)overwritten++;if(packets==1)event("first_packet","reference complete packet bytes="+p.length);});
-                if(packets>before){lastWhole=SystemClock.elapsedRealtime();message="Receiving complete reference packets";}
+                if(packets>before){lastWhole=SystemClock.elapsedRealtime();lastPacketAt=lastWhole;message="Receiving complete reference packets";}
                 badHeaders=current.bad;
             }else if(n<0)errors++;
             if(stop)break;
@@ -305,13 +310,13 @@ public final class MainActivity extends Activity {
             int b=c.bulkTransfer(status,sideB,sideB.length,10);
             if(a>0)sideBytesA+=a;if(b>0)sideBytesB+=b;
             long now=SystemClock.elapsedRealtime();
-            if(now-lastLog>=1000){event("reference_progress","bytes="+bytes+" packets="+packets+" telemetry81="+sideBytesA+" status83="+sideBytesB+" reads="+readCount+" negative="+errors+" restarts="+restarts+" buffered="+current.buffered()+" devicePresent="+manager.getDeviceList().containsValue(d));lastLog=now;}
-            if(now-start>=10000&&packets>=10&&now-lastWhole<2000){event("stream_test_threshold","reference complete packets="+packets);return true;}
-            if(now-start>=30000)throw new IOException("Reference stream did not pass within 30 seconds");
+            if(now-lastLog>=(continuous&&qualified?10000:1000)){event("reference_progress","bytes="+bytes+" packets="+packets+" telemetry81="+sideBytesA+" status83="+sideBytesB+" reads="+readCount+" negative="+errors+" restarts="+restarts+" buffered="+current.buffered()+" devicePresent="+manager.getDeviceList().containsValue(d));lastLog=now;}
+            if(!qualified&&now-start>=10000&&packets>=10&&now-lastWhole<2000){event("stream_test_threshold","reference complete packets="+packets);if(!continuous)return true;qualified=true;result("LIVE","Initial packet reception threshold met; streaming continues until disconnected");}
+            if(!qualified&&now-start>=30000)throw new IOException("Reference stream did not pass within 30 seconds");
             long stall=packets==0?800:3000;
             if(now-lastWhole>=stall){
                 if(restarts>=2){byte[] p=current.imagePreview();if(p!=null){preview.set(p);recoveredPreviews++;event("recovered_preview","reference incomplete still bytes="+p.length);}throw new IOException("Reference stream stalled after two bounded restarts");}
-                restarts++;event("reference_restart","number="+restarts+" packets="+packets+" buffered="+current.buffered());
+                restarts++;if(continuous)liveRestartCount=restarts;event("reference_restart","number="+restarts+" packets="+packets+" buffered="+current.buffered());
                 current=new PacketAssembler();referenceStart(c,telemetry,sideA,false);
                 lastWhole=SystemClock.elapsedRealtime();stage="reference streaming";
             }
@@ -339,11 +344,11 @@ public final class MainActivity extends Activity {
             require(one!=null&&two!=null&&in!=null&&in.getType()==UsbConstants.USB_ENDPOINT_XFER_BULK,"Required interfaces or endpoint missing");
             stage="open";c=manager.openDevice(d);require(c!=null,"openDevice returned null");event("operation_result","opened");
             if(mode.equals("open")){observe(d,"open only",15000);testPassed=true;return;}
-            if(mode.equals("reference")){
+            if(mode.equals("reference")||mode.equals("live")){
                 require(zeroInterface!=null&&telemetryIn!=null&&fileIn!=null,"Reference auxiliary endpoints missing");
                 event("reference_config","Using already active configuration; no setConfiguration call");
                 for(UsbInterface u:new UsbInterface[]{zeroInterface,one,two}){stage="reference claim "+u.getId();boolean ok=c.claimInterface(u,false);event("reference_claim","id="+u.getId()+" alt="+u.getAlternateSetting()+" claimed="+ok);require(ok,"Unable to claim interface "+u.getId()+" without forcing");}
-                testPassed=referenceCapture(d,c,in,telemetryIn,fileIn,assembler);return;
+                testPassed=referenceCapture(d,c,in,telemetryIn,fileIn,assembler,mode.equals("live"));return;
             }
             stage="configuration 3";long cfgStart=SystemClock.elapsedRealtime();boolean configured=c.setConfiguration(config);event("operation_result","setConfiguration="+configured+" ms="+(SystemClock.elapsedRealtime()-cfgStart));
             require(configured,"setConfiguration failed; unplug and power-cycle FLIR");
@@ -406,9 +411,11 @@ public final class MainActivity extends Activity {
             else if(testPassed&&!failed&&!stop){lastOutcome="pass_"+mode;stage="idle";transition("idle",mode+" isolation passed; export diagnostics or select next stage");}
             else if(stop){if(lastOutcome.equals("running"))lastOutcome="cancelled";stage="idle";transition("idle","Disconnected");}
             else{if(lastOutcome.equals("running"))lastOutcome="failed_"+mode;transition("error","Isolation failed: "+lastOutcome+"; unplug and power-cycle before retry");}
-            observationDuration=0;
-            String verdict=lastOutcome.startsWith("pass_")?"PASS":(detached||failed&&!stop?"FAIL":"INCOMPLETE");
-            result(verdict,verdict.equals("PASS")?((mode.equals("stream")||mode.equals("reference"))?"At least 10 complete packets, observed 10 seconds and stable after close":"15 seconds stable plus 5 seconds after close"):lastOutcome);
+            observationDuration=0;liveEndedAt=SystemClock.elapsedRealtime();
+            if(mode.equals("live")&&stop&&!detached&&!failed){lastOutcome="live_ended";transition("idle","Live session ended — "+stopReason);}
+            String verdict=lastOutcome.equals("live_ended")?"ENDED":lastOutcome.startsWith("pass_")?"PASS":(detached||failed&&!stop?"FAIL":"INCOMPLETE");
+            result(verdict,verdict.equals("PASS")?((mode.equals("stream")||mode.equals("reference"))?"At least 10 complete packets, observed 10 seconds and stable after close":"15 seconds stable plus 5 seconds after close"):(verdict.equals("ENDED")?stopReason+"; "+packets+" complete packets":lastOutcome));
+            if(mode.equals("live"))event("live_session_end","outcome="+verdict+" reason="+stopReason+" durationMs="+(liveStartedAt==0?0:liveEndedAt-liveStartedAt)+" packets="+packets+" restarts="+liveRestartCount);
             worker=null;attemptActive=false;
             event("isolation_result","mode="+mode+" outcome="+lastOutcome+" detachDelta="+(detachCount-detachAtStart)+" attachTotal="+attachCount+" bytes="+bytes+" frames="+packets);
             event("worker_finished","USB resources closed; needsDetach="+needsDetach);
