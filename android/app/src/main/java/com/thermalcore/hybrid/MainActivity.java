@@ -7,6 +7,18 @@ import android.hardware.usb.*;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraAccessException;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.ImageReader;
+import android.media.Image;
+import android.graphics.ImageFormat;
+import android.util.Size;
+import android.content.pm.PackageManager;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import android.os.*;
 import android.webkit.*;
 import android.view.*;
@@ -39,10 +51,20 @@ public final class MainActivity extends Activity {
     private volatile boolean torchSupported,torchAvailable,torchOn,torchPending,torchOwned,torchForeground;
     private boolean torchCallbackRegistered;
     private volatile String torchMessage="Checking phone flashlight";
+    private static final int PHONE_CAMERA_PERMISSION=82;
+    private final Handler phoneHandler=new Handler(Looper.getMainLooper());
+    private volatile String phoneInventoryJson="",phoneStatusJson="{\"status\":\"NOT RUN\",\"message\":\"Not tested\"}";
+    private final AtomicReference<byte[]> phoneJpeg=new AtomicReference<>();
+    private CameraDevice comparisonCamera;
+    private CameraCaptureSession comparisonSession;
+    private ImageReader comparisonReader;
+    private int phoneGeneration;
+    private boolean phoneBusy,phonePermissionPending,phoneCaptureAfterPermission;
+    private long phoneStartMs,phoneStartPackets;
     private volatile long liveStartedAt,lastPacketAt,liveRestartCount,liveEndedAt;
     private volatile String stopReason="";
     private final String sessionId=java.util.UUID.randomUUID().toString();
-    private static final String VERSION="0.3.2";
+    private static final String VERSION="0.3.3";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
@@ -66,7 +88,7 @@ public final class MainActivity extends Activity {
     private void transition(String s,String msg) {state=s;message=msg;event("state",s+": "+msg);}
     private synchronized String diagnosticReport() {
         try{return new JSONObject().put("version",VERSION).put("environment",environment()).put("needsDetach",needsDetach).put("nativeStatus",new JSONObject(statusJson()))
-                .put("events",trace).toString();}catch(Exception e){return "{}";}
+                .put("phoneCameraInventory",phoneInventoryJson.isEmpty()?JSONObject.NULL:new JSONObject(phoneInventoryJson)).put("phoneCameraTest",new JSONObject(phoneStatusJson)).put("events",trace).toString();}catch(Exception e){return "{}";}
     }
     private synchronized void result(String outcome,String reason){
         try{JSONObject all=new JSONObject(resultsJson);all.put(testMode,new JSONObject().put("outcome",outcome).put("reason",reason).put("attempt",attempt).put("utcMs",System.currentTimeMillis()).put("frames",packets).put("bytes",bytes));resultsJson=all.toString();getPreferences(MODE_PRIVATE).edit().putString("isolation_results_v025",resultsJson).apply();event("isolation_ui_result",testMode+" "+outcome+" "+reason);}
@@ -221,6 +243,7 @@ public final class MainActivity extends Activity {
         }catch(Exception e){torchSupported=false;torchMessage="Flashlight detection failed";event("torch_error","inventory "+e.getClass().getSimpleName());}
     }
     private void changePhoneTorch(boolean enabled){
+        if(phoneBusy){event("torch_blocked","phone capture active");return;}
         if(!torchSupported||phoneCameras==null||!torchAvailable||!torchForeground){torchMessage="Phone flashlight unavailable";event("torch_blocked","available="+torchAvailable+" foreground="+torchForeground);return;}
         if(torchPending)return;
         long t=SystemClock.elapsedRealtime();torchPending=true;event("torch_request","enabled="+enabled);
@@ -235,7 +258,56 @@ public final class MainActivity extends Activity {
         try{phoneCameras.setTorchMode(torchCameraId,false);torchOwned=false;torchPending=false;event("torch_release",reason);}
         catch(Exception e){event("torch_error","release "+e.getClass().getSimpleName());}
     }
+    private static JSONArray numbers(float[] a){JSONArray out=new JSONArray();if(a!=null)for(float x:a)try{out.put(Float.isFinite(x)?(double)x:JSONObject.NULL);}catch(Exception ignored){}return out;}
+    private void phoneState(String status,String msg,long count,long sensorNs){
+        try{phoneStatusJson=new JSONObject().put("status",status).put("message",msg).put("ms",phoneStartMs==0?0:SystemClock.elapsedRealtime()-phoneStartMs).put("bytes",count).put("sensorTimestampNs",sensorNs).put("flirPacketsSinceStart",Math.max(0,packets-phoneStartPackets)).put("flirStreaming","streaming".equals(state)).toString();event("phone_camera_test",status+" "+msg+" bytes="+count+" elapsedMs="+(phoneStartMs==0?0:SystemClock.elapsedRealtime()-phoneStartMs));}catch(Exception ignored){}
+    }
+    private String scanPhoneCameras() throws Exception{
+        long t=SystemClock.elapsedRealtime();CameraManager cm=(CameraManager)getSystemService(CAMERA_SERVICE);if(cm==null)throw new IllegalStateException("no camera service");
+        Map<String,String> aliases=new LinkedHashMap<>();String[] logical=cm.getCameraIdList();for(String id:logical)aliases.put(id,"camera "+(aliases.size()+1));
+        if(Build.VERSION.SDK_INT>=28)for(String id:logical)for(String child:cm.getCameraCharacteristics(id).getPhysicalCameraIds())if(!aliases.containsKey(child))aliases.put(child,"camera "+(aliases.size()+1));
+        JSONArray cameras=new JSONArray();String chosen=null;
+        for(Map.Entry<String,String> item:aliases.entrySet()){String id=item.getKey();try{
+            CameraCharacteristics c=cm.getCameraCharacteristics(id);Integer facing=c.get(CameraCharacteristics.LENS_FACING);boolean rear=Integer.valueOf(CameraCharacteristics.LENS_FACING_BACK).equals(facing);
+            JSONObject j=new JSONObject().put("label",item.getValue()).put("rear",rear).put("facing",facing==null?JSONObject.NULL:facing).put("orientation",c.get(CameraCharacteristics.SENSOR_ORIENTATION)).put("focalLengthsMm",numbers(c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS))).put("intrinsics",numbers(c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION))).put("poseTranslationMeters",numbers(c.get(CameraCharacteristics.LENS_POSE_TRANSLATION))).put("poseRotationQuaternion",numbers(c.get(CameraCharacteristics.LENS_POSE_ROTATION))).put("timestampSource",c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE));
+            if(Build.VERSION.SDK_INT>=28){JSONArray children=new JSONArray();for(String child:c.getPhysicalCameraIds())children.put(aliases.get(child));j.put("physicalCameras",children).put("poseReference",c.get(CameraCharacteristics.LENS_POSE_REFERENCE)).put("distortion",numbers(c.get(CameraCharacteristics.LENS_DISTORTION))).put("syncType",c.get(CameraCharacteristics.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE));}
+            android.util.SizeF physical=c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);if(physical!=null)j.put("sensorSizeMm",new JSONArray().put(physical.getWidth()).put(physical.getHeight()));android.graphics.Rect rect=c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);if(rect!=null)j.put("activeArray",new JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom));
+            StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);Size[] sizes=map==null?null:map.getOutputSizes(ImageFormat.JPEG);JSONArray resolutions=new JSONArray();if(sizes!=null)for(Size size:sizes)resolutions.put(size.getWidth()+"x"+size.getHeight());j.put("jpegSizes",resolutions);cameras.put(j);
+            if(chosen==null&&rear&&Arrays.asList(logical).contains(id)&&sizes!=null&&sizes.length>0)chosen=id;
+        }catch(Exception e){cameras.put(new JSONObject().put("label",item.getValue()).put("error",e.getClass().getSimpleName()));}}
+        JSONArray concurrent=new JSONArray();if(Build.VERSION.SDK_INT>=30)for(java.util.Set<String> group:cm.getConcurrentCameraIds()){JSONArray labels=new JSONArray();for(String id:group)if(aliases.containsKey(id))labels.put(aliases.get(id));concurrent.put(labels);}
+        phoneInventoryJson=new JSONObject().put("status","COMPLETE").put("permission",checkSelfPermission(android.Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED).put("cameras",cameras).put("concurrentGroups",concurrent).put("selectedRear",chosen==null?JSONObject.NULL:aliases.get(chosen)).put("ms",SystemClock.elapsedRealtime()-t).toString();event("phone_camera_inventory","count="+cameras.length()+" rearSelected="+(chosen!=null)+" ms="+(SystemClock.elapsedRealtime()-t));return chosen;
+    }
+    private void beginPhoneCheck(boolean capture){
+        if(destroyed||!torchForeground||phoneBusy||phonePermissionPending)return;
+        phoneStartMs=SystemClock.elapsedRealtime();phoneStartPackets=packets;
+        if(checkSelfPermission(android.Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){phonePermissionPending=true;phoneCaptureAfterPermission=capture;phoneState("PERMISSION","Allow optional camera access for lens metadata and test",0,0);requestPermissions(new String[]{android.Manifest.permission.CAMERA},PHONE_CAMERA_PERMISSION);return;}
+        try{String id=scanPhoneCameras();if(!capture){phoneState("COMPLETE","Camera capabilities checked; no image captured",0,0);return;}if(torchOn||torchPending){phoneState("BLOCKED","Turn phone flashlight off before camera test",0,0);return;}if(id==null){phoneState("UNAVAILABLE","No rear JPEG camera available",0,0);return;}startPhoneCapture(id);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();}
+    }
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
+        super.onRequestPermissionsResult(request,permissions,results);if(request!=PHONE_CAMERA_PERMISSION)return;phonePermissionPending=false;boolean capture=phoneCaptureAfterPermission;phoneCaptureAfterPermission=false;
+        if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED){try{scanPhoneCameras();phoneState("COMPLETE",capture?"Permission granted; tap Capture comparison image again":"Camera capabilities checked",0,0);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);}}else phoneState("DENIED","Phone camera permission denied; FLIR unaffected",0,0);
+    }
+    private void closePhoneCapture(){phoneBusy=false;phoneGeneration++;if(comparisonSession!=null){comparisonSession.close();comparisonSession=null;}if(comparisonCamera!=null){comparisonCamera.close();comparisonCamera=null;}if(comparisonReader!=null){comparisonReader.close();comparisonReader=null;}}
+    @SuppressWarnings("deprecation") private void startPhoneCapture(String id) throws Exception{
+        CameraManager cm=(CameraManager)getSystemService(CAMERA_SERVICE);CameraCharacteristics c=cm.getCameraCharacteristics(id);Size[] sizes=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP).getOutputSizes(ImageFormat.JPEG);Size best=sizes[0];for(Size z:sizes){long a=(long)z.getWidth()*z.getHeight(),b=(long)best.getWidth()*best.getHeight();if(Math.abs(a-640L*480)<Math.abs(b-640L*480))best=z;}
+        phoneBusy=true;phoneJpeg.set(null);int token=++phoneGeneration;phoneState("RUNNING","Opening rear camera for one comparison image",0,0);
+        comparisonReader=ImageReader.newInstance(best.getWidth(),best.getHeight(),ImageFormat.JPEG,2);
+        comparisonReader.setOnImageAvailableListener(reader->{if(token!=phoneGeneration)return;try(Image image=reader.acquireLatestImage()){if(image==null)return;java.nio.ByteBuffer buffer=image.getPlanes()[0].getBuffer();if(buffer.remaining()>8*1024*1024)throw new IOException("image too large");byte[] jpeg=new byte[buffer.remaining()];buffer.get(jpeg);phoneJpeg.set(jpeg);phoneState("PASS","Single phone image captured; not synchronized to FLIR",jpeg.length,image.getTimestamp());}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);}finally{closePhoneCapture();}},phoneHandler);
+        cm.openCamera(id,new CameraDevice.StateCallback(){
+            @Override public void onOpened(CameraDevice camera){if(token!=phoneGeneration||!torchForeground){camera.close();return;}comparisonCamera=camera;try{camera.createCaptureSession(Collections.singletonList(comparisonReader.getSurface()),new CameraCaptureSession.StateCallback(){
+                @Override public void onConfigured(CameraCaptureSession session){if(token!=phoneGeneration){session.close();return;}comparisonSession=session;try{CaptureRequest.Builder b=camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);b.addTarget(comparisonReader.getSurface());b.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);b.set(CaptureRequest.FLASH_MODE,CaptureRequest.FLASH_MODE_OFF);session.capture(b.build(),null,phoneHandler);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();}}
+                @Override public void onConfigureFailed(CameraCaptureSession session){session.close();if(token==phoneGeneration){phoneState("FAIL","Camera session configuration failed",0,0);closePhoneCapture();}}
+            },phoneHandler);}catch(Exception e){phoneState("FAIL",e.getClass().getSimpleName(),0,0);closePhoneCapture();}}
+            @Override public void onDisconnected(CameraDevice camera){camera.close();if(token==phoneGeneration){phoneState("FAIL","Phone camera disconnected",0,0);closePhoneCapture();}}
+            @Override public void onError(CameraDevice camera,int error){camera.close();if(token==phoneGeneration){phoneState("FAIL","Phone camera error "+error,0,0);closePhoneCapture();}}
+        },phoneHandler);phoneHandler.postDelayed(()->{if(token==phoneGeneration&&phoneBusy){phoneState("FAIL","Phone camera capture timed out",0,0);closePhoneCapture();}},10000);
+    }
     public final class Bridge {
+        @JavascriptInterface public String phoneCameraStatus(){return phoneStatusJson;}
+        @JavascriptInterface public String phoneCameraInventory(){return phoneInventoryJson;}
+        @JavascriptInterface public void checkPhoneCameras(boolean capture){runOnUiThread(()->beginPhoneCheck(capture));}
+        @JavascriptInterface public String takePhoneJpeg(){byte[] jpeg=phoneJpeg.getAndSet(null);return jpeg==null?"":Base64.encodeToString(jpeg,Base64.NO_WRAP);}
         @JavascriptInterface public String torchStatus(){return torchStatusJson();}
         @JavascriptInterface public void setPhoneTorch(boolean enabled){runOnUiThread(()->changePhoneTorch(enabled));}
         @JavascriptInterface public void fullscreen(boolean enabled){runOnUiThread(()->applyViewerImmersive(enabled));}
@@ -501,9 +573,9 @@ public final class MainActivity extends Activity {
         }
     }
     @Override protected void onStart(){super.onStart();torchForeground=true;event("lifecycle","onStart");}
-    @Override protected void onStop(){torchForeground=false;releasePhoneTorch("app background");super.onStop();event("lifecycle","onStop mode="+testMode+" stage="+stage);if(worker!=null)requestStop("app moved to background");}
+    @Override protected void onStop(){torchForeground=false;if(phoneBusy){phoneState("INCOMPLETE","App backgrounded during phone capture",0,0);closePhoneCapture();}phoneJpeg.set(null);releasePhoneTorch("app background");super.onStop();event("lifecycle","onStop mode="+testMode+" stage="+stage);if(worker!=null)requestStop("app moved to background");}
     @Override protected void onDestroy(){
-        torchForeground=false;releasePhoneTorch("activity destroyed");if(torchCallbackRegistered){phoneCameras.unregisterTorchCallback(torchCallback);torchCallbackRegistered=false;}
+        torchForeground=false;closePhoneCapture();phoneJpeg.set(null);releasePhoneTorch("activity destroyed");if(torchCallbackRegistered){phoneCameras.unregisterTorchCallback(torchCallback);torchCallbackRegistered=false;}
         destroyed=true;requestStop("activity destroyed");
         if(receiverRegistered)unregisterReceiver(receiver);
         if(web!=null){web.removeJavascriptInterface("ThermalNative");web.destroy();}
