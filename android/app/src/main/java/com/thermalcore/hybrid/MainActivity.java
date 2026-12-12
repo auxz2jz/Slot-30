@@ -67,7 +67,7 @@ public final class MainActivity extends Activity {
     private volatile long liveStartedAt,lastPacketAt,liveRestartCount,liveEndedAt;
     private volatile String stopReason="";
     private final String sessionId=java.util.UUID.randomUUID().toString();
-    private static final String VERSION="0.3.4";
+    private static final String VERSION="0.3.5";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
