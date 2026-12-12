@@ -67,7 +67,7 @@ public final class MainActivity extends Activity {
     private volatile long liveStartedAt,lastPacketAt,liveRestartCount,liveEndedAt;
     private volatile String stopReason="";
     private final String sessionId=java.util.UUID.randomUUID().toString();
-    private static final String VERSION="0.3.5";
+    private static final String VERSION="0.3.6";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
@@ -319,6 +319,7 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public String phoneCameraInventory(){return phoneInventoryJson;}
         @JavascriptInterface public void checkPhoneCameras(boolean capture){runOnUiThread(()->beginPhoneCheck(capture));}
         @JavascriptInterface public String takePhoneJpeg(){byte[] jpeg=phoneJpeg.getAndSet(null);return jpeg==null?"":Base64.encodeToString(jpeg,Base64.NO_WRAP);}
+        @JavascriptInterface public String phoneBattery(){try{Intent b=registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));if(b==null)return "{}";int level=b.getIntExtra(BatteryManager.EXTRA_LEVEL,-1),scale=b.getIntExtra(BatteryManager.EXTRA_SCALE,-1),status=b.getIntExtra(BatteryManager.EXTRA_STATUS,-1);if(level<0||scale<=0||level>scale)return "{}";String state=status==BatteryManager.BATTERY_STATUS_CHARGING?"charging":status==BatteryManager.BATTERY_STATUS_FULL?"full":status==BatteryManager.BATTERY_STATUS_DISCHARGING||status==BatteryManager.BATTERY_STATUS_NOT_CHARGING?"not charging":"unknown";return new JSONObject().put("percent",Math.round(level*100.0/scale)).put("status",state).put("plugged",b.getIntExtra(BatteryManager.EXTRA_PLUGGED,-1)).toString();}catch(Exception e){return "{}";}}
         @JavascriptInterface public String torchStatus(){return torchStatusJson();}
         @JavascriptInterface public void setPhoneTorch(boolean enabled){runOnUiThread(()->changePhoneTorch(enabled));}
         @JavascriptInterface public void fullscreen(boolean enabled){runOnUiThread(()->applyViewerImmersive(enabled));}
