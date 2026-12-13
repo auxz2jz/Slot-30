@@ -61,10 +61,10 @@ final class MessageVideo {
  }
  private static long parse(String s){try{return Long.parseLong(s);}catch(Exception e){return 0;}}
  private static int clamp(int x){return Math.min(255,Math.max(0,x));}
- private static void put(Image.Plane plane,int x,int y,int value){ByteBuffer b=plane.getBuffer();b.put(b.position()+y*plane.getRowStride()+x*plane.getPixelStride(),(byte)clamp(value));}
+ private static final class PlaneWriter {final ByteBuffer b;final int base,row,pixel;PlaneWriter(Image.Plane p){b=p.getBuffer();base=b.position();row=p.getRowStride();pixel=p.getPixelStride();}void put(int x,int y,int v){b.put(base+y*row+x*pixel,(byte)clamp(v));}}
  private static void writeYuv(Image img,int[] p,int w,int h){
-  Image.Plane[] planes=img.getPlanes();
-  for(int y=0;y<h;y++)for(int x=0;x<w;x++){int c=p[y*w+x],r=(c>>16)&255,g=(c>>8)&255,b=c&255;put(planes[0],x,y,((66*r+129*g+25*b+128)>>8)+16);}
-  for(int y=0;y<h;y+=2)for(int x=0;x<w;x+=2){int r=0,g=0,b=0;for(int dy=0;dy<2;dy++)for(int dx=0;dx<2;dx++){int c=p[(y+dy)*w+x+dx];r+=(c>>16)&255;g+=(c>>8)&255;b+=c&255;}r/=4;g/=4;b/=4;put(planes[1],x/2,y/2,((-38*r-74*g+112*b+128)>>8)+128);put(planes[2],x/2,y/2,((112*r-94*g-18*b+128)>>8)+128);}
+  Image.Plane[] planes=img.getPlanes();PlaneWriter yPlane=new PlaneWriter(planes[0]),uPlane=new PlaneWriter(planes[1]),vPlane=new PlaneWriter(planes[2]);
+  for(int y=0;y<h;y++)for(int x=0;x<w;x++){int c=p[y*w+x],r=(c>>16)&255,g=(c>>8)&255,b=c&255;yPlane.put(x,y,((66*r+129*g+25*b+128)>>8)+16);}
+  for(int y=0;y<h;y+=2)for(int x=0;x<w;x+=2){int r=0,g=0,b=0;for(int dy=0;dy<2;dy++)for(int dx=0;dx<2;dx++){int c=p[(y+dy)*w+x+dx];r+=(c>>16)&255;g+=(c>>8)&255;b+=c&255;}r/=4;g/=4;b/=4;uPlane.put(x/2,y/2,((-38*r-74*g+112*b+128)>>8)+128);vPlane.put(x/2,y/2,((112*r-94*g-18*b+128)>>8)+128);}
  }
 }
