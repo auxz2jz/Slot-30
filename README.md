@@ -148,3 +148,6 @@ Existing canvas MediaRecorder kept, saves original with MIME-matching extension;
 
 ### TC-026A — conversion handoff guard
 Prevent polling stale previous conversion status while FileReader prepares the next source; handle idle native state explicitly. Cache YUV plane buffer/strides once per frame rather than per pixel. JavaScript syntax checked. Device conversion still untested.
+
+### TC-026B — Android share intent build correction
+Build 49072273497 failed Java compilation because Intent.setClipData returns void. Set clip data separately while retaining read URI grant and explicit chooser. USB packet assembler test passed; corrected APK build and physical MP4/share test pending.
