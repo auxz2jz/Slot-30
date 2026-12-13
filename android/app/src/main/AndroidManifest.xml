@@ -6,5 +6,6 @@
 <uses-feature android:name="android.hardware.camera.flash" android:required="false"/>
 <application android:label="ThermalCore" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false" android:usesCleartextTraffic="false">
 <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+<provider android:name=".MessageVideoProvider" android:authorities="${applicationId}.messagevideo" android:exported="false" android:grantUriPermissions="true"/>
 </application>
 </manifest>

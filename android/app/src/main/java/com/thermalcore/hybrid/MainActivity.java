@@ -67,7 +67,7 @@ public final class MainActivity extends Activity {
     private volatile long liveStartedAt,lastPacketAt,liveRestartCount,liveEndedAt;
     private volatile String stopReason="";
     private final String sessionId=java.util.UUID.randomUUID().toString();
-    private static final String VERSION="0.3.6";
+    private static final String VERSION="0.3.7";
     private volatile Thread worker;
     private UsbDevice pending;
     private final AtomicReference<byte[]> latest=new AtomicReference<>();
@@ -76,6 +76,19 @@ public final class MainActivity extends Activity {
     private JSONArray trace=new JSONArray();
     private long seq, session=SystemClock.elapsedRealtime();
     private byte[] pendingSave;
+    private volatile String messageVideoJson="{\"state\":\"idle\"}";
+    private volatile File preparedVideo;
+    private boolean messageVideoWorking;
+    private synchronized void messageVideoState(String state,int progress,String message){try{messageVideoJson=new JSONObject().put("state",state).put("progress",progress).put("message",message).toString();}catch(Exception ignored){}}
+    private synchronized void prepareMessageVideo(String b64,String mime,double recordedSeconds,int seconds,int budget){
+        if(messageVideoWorking)return;
+        if(b64==null||b64.length()>70_000_000||!Double.isFinite(recordedSeconds)||recordedSeconds<=0||!Arrays.asList(5,10,15,30).contains(seconds)||!Arrays.asList(300000,1000000,5000000).contains(budget)||mime==null||!(mime.startsWith("video/webm")||mime.startsWith("video/mp4"))){messageVideoState("error",0,"Invalid source or clip settings");event("message_video_error","invalid source/settings");return;}
+        messageVideoWorking=true;preparedVideo=null;messageVideoState("working",0,"Preparing");final long start=SystemClock.elapsedRealtime();
+        new Thread(()->{File input=null,output=null;try{File dir=new File(getCacheDir(),"message_video");if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("cache unavailable");File[] old=dir.listFiles();if(old!=null)for(File f:old)if(System.currentTimeMillis()-f.lastModified()>86400000L)f.delete();input=File.createTempFile("source-",mime.startsWith("video/mp4")?".mp4":".webm",dir);try(FileOutputStream out=new FileOutputStream(input)){out.write(Base64.decode(b64,Base64.DEFAULT));}output=new File(dir,"thermal-"+java.util.UUID.randomUUID().toString().replace("-","")+".mp4");MessageVideo.Result r=MessageVideo.convert(input,output,recordedSeconds,seconds,budget,p->messageVideoState("working",p,"Encoding"));if(destroyed)throw new IOException("activity closed");preparedVideo=output;messageVideoJson=new JSONObject().put("state","ready").put("progress",100).put("bytes",r.bytes).put("seconds",r.seconds).put("width",r.width).put("height",r.height).put("fps",r.fps).put("targetBytes",budget).put("ms",SystemClock.elapsedRealtime()-start).put("codec","video/avc").toString();event("message_video_ready","bytes="+r.bytes+" seconds="+r.seconds+" "+r.width+"x"+r.height+" ms="+(SystemClock.elapsedRealtime()-start));}catch(Exception e){if(output!=null)output.delete();preparedVideo=null;String reason=e instanceof MessageVideo.SizeException?"File exceeds target. Choose shorter clip or larger target.":"MP4 conversion failed ("+e.getClass().getSimpleName()+"). Try a short recording or a different size.";messageVideoState("error",0,reason);event("message_video_error",e.getClass().getSimpleName()+" ms="+(SystemClock.elapsedRealtime()-start));}finally{if(input!=null)input.delete();synchronized(MainActivity.this){messageVideoWorking=false;}}},"thermal-message-video").start();
+    }
+    private void sharePreparedVideo(){File f=preparedVideo;if(f==null||!f.isFile()){event("message_video_share_error","no prepared file");return;}android.net.Uri uri=android.net.Uri.parse("content://"+getPackageName()+".messagevideo/"+f.getName());Intent i=new Intent(Intent.ACTION_SEND).setType("video/mp4").putExtra(Intent.EXTRA_STREAM,uri).setClipData(ClipData.newUri(getContentResolver(),"Thermal video",uri)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);try{startActivity(Intent.createChooser(i,"Share thermal video"));event("message_video_share","chooser opened bytes="+f.length());}catch(Exception e){event("message_video_share_error",e.getClass().getSimpleName());Toast.makeText(this,"Unable to open share menu",Toast.LENGTH_SHORT).show();}}
+    private void savePreparedVideo(){File f=preparedVideo;if(f==null||!f.isFile()||pendingSave!=null){event("message_video_save_error","no file or picker busy");return;}try{pendingSave=java.nio.file.Files.readAllBytes(f.toPath());Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("video/mp4").putExtra(Intent.EXTRA_TITLE,"thermal-message-"+System.currentTimeMillis()+".mp4");startActivityForResult(i,SAVE);event("message_video_save","picker opened bytes="+f.length());}catch(Exception e){pendingSave=null;event("message_video_save_error",e.getClass().getSimpleName());}}
+
     private boolean receiverRegistered;
 
     private synchronized void event(String kind,String detail) {
@@ -91,7 +104,7 @@ public final class MainActivity extends Activity {
     private void transition(String s,String msg) {state=s;message=msg;event("state",s+": "+msg);}
     private synchronized String diagnosticReport() {
         try{return new JSONObject().put("version",VERSION).put("environment",environment()).put("needsDetach",needsDetach).put("nativeStatus",new JSONObject(statusJson()))
-                .put("phoneCameraInventory",phoneInventoryJson.isEmpty()?JSONObject.NULL:new JSONObject(phoneInventoryJson)).put("phoneCameraTest",new JSONObject(phoneStatusJson)).put("events",trace).toString();}catch(Exception e){return "{}";}
+                .put("phoneCameraInventory",phoneInventoryJson.isEmpty()?JSONObject.NULL:new JSONObject(phoneInventoryJson)).put("phoneCameraTest",new JSONObject(phoneStatusJson)).put("messageVideo",new JSONObject(messageVideoJson)).put("events",trace).toString();}catch(Exception e){return "{}";}
     }
     private synchronized void result(String outcome,String reason){
         try{JSONObject all=new JSONObject(resultsJson);all.put(testMode,new JSONObject().put("outcome",outcome).put("reason",reason).put("attempt",attempt).put("utcMs",System.currentTimeMillis()).put("frames",packets).put("bytes",bytes));resultsJson=all.toString();getPreferences(MODE_PRIVATE).edit().putString("isolation_results_v025",resultsJson).apply();event("isolation_ui_result",testMode+" "+outcome+" "+reason);}
@@ -342,6 +355,11 @@ public final class MainActivity extends Activity {
                 event("copy_result","diagnostics copied");
             });
         }
+        @JavascriptInterface public void prepareMessageVideo(String b64,String mime,double recordedSeconds,int seconds,int budget){MainActivity.this.prepareMessageVideo(b64,mime,recordedSeconds,seconds,budget);}
+        @JavascriptInterface public String messageVideoStatus(){return messageVideoJson;}
+        @JavascriptInterface public void resetMessageVideo(){synchronized(MainActivity.this){if(!messageVideoWorking){preparedVideo=null;messageVideoState("idle",0,"");}}}
+        @JavascriptInterface public void shareMessageVideo(){runOnUiThread(()->sharePreparedVideo());}
+        @JavascriptInterface public void saveMessageVideo(){runOnUiThread(()->savePreparedVideo());}
         @JavascriptInterface public void save(String name,String mime,String b64){
             if(b64==null||b64.length()>70_000_000||name==null||!name.matches("[A-Za-z0-9._-]{1,100}")){
                 event("save_error","invalid name or size");return;
